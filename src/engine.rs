@@ -1,0 +1,1299 @@
+//! Toys, playlists, the session and the levels they produce. Knows nothing of Bluetooth or HTTP: it is told what happened
+//! (a link went up or down, time passed) and answers with the writes that should be made (`Effect`s).
+//!
+//! Level sent to a motor = waveform(t) % x clamp(base + item offset, 0, max). Time only moves in `tick`, which is given the
+//! monotonic clock, so tests can run hours in no time.
+
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::{
+    config::ToyConf,
+    model::*,
+};
+
+/// No more than this much time is counted for one tick, so a stalled program never skips ahead in a playlist.
+const MAX_DT: f64 = 2.0;
+pub const LOW_BATTERY: u8 = 25;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LinkState {
+    Disconnected,
+    Connecting,
+    Connected,
+    /// It was connected and the link dropped without being asked to: the toy may still be running.
+    Lost,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Stopped,
+    Playing,
+    Paused,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum EngineError {
+    NotFound(String),
+    LinkLost(String),
+    Invalid(String),
+    Empty(String),
+    Conflict(String),
+}
+
+impl EngineError {
+    pub fn message(&self) -> &str {
+        match self {
+            EngineError::NotFound(m) | EngineError::LinkLost(m) | EngineError::Invalid(m) | EngineError::Empty(m) | EngineError::Conflict(m) => m,
+        }
+    }
+}
+
+/// A write the link layer should make.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    /// Set these levels (one per motor), replacing any level still waiting.
+    Levels { toy: String, levels: Vec<u8> },
+    /// Stop now, ahead of everything else.
+    Stop { toy: String },
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Notice {
+    pub level: &'static str,
+    pub toy: Option<String>,
+    pub code: &'static str,
+    pub message: String,
+}
+
+pub struct PlaylistState {
+    pub mode: Mode,
+    pub items: Vec<Item>,
+    pub status: Status,
+    pub index: usize,
+    /// Seconds into the current item.
+    pub pos: f64,
+    /// Play order: the identity, unless shuffled.
+    order: Vec<usize>,
+}
+
+struct Run {
+    levels: Vec<u8>,
+    remaining: f64,
+}
+
+pub struct Toy {
+    pub id: String,
+    pub name: String,
+    pub model: Model,
+    pub address: String,
+    pub max_level: u8,
+    pub link: LinkState,
+    pub battery: Option<u8>,
+    pub rssi: Option<i16>,
+    pub base: Vec<u8>,
+    pub pl: PlaylistState,
+    run: Option<Run>,
+    /// What the output is moving to, in levels, as a fraction (machines move gradually).
+    out_f: Vec<f32>,
+    /// What was last handed to the link.
+    sent: Vec<u8>,
+    pub last_reply: Option<String>,
+    /// After a lost link: the toy may be vibrating and nothing can reach it.
+    pub may_be_running: bool,
+    missing_noted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionStatus {
+    Stopped,
+    Running,
+    Paused,
+}
+
+pub struct Session {
+    pub status: SessionStatus,
+    /// Seconds; 0 means until stopped.
+    pub length: u32,
+    pub elapsed: f64,
+    pub name: Option<String>,
+}
+
+pub struct Core {
+    pub toys: Vec<Toy>,
+    pub session: Session,
+    waveforms: HashMap<String, Waveform>,
+    patterns: HashMap<String, Pattern>,
+    last_tick: Option<Instant>,
+    rng: u64,
+    notices: Vec<Notice>,
+    /// Bumped whenever something other than the passing of time changes, so the page is told.
+    pub rev: u64,
+    /// Bumped when the playlists, base levels or session length change, so the workspace is saved.
+    pub ws_rev: u64,
+}
+
+fn toy_from(c: &ToyConf) -> Toy {
+    let n = c.model.motors();
+    Toy {
+        id: c.id.clone(),
+        name: c.name.clone(),
+        model: c.model,
+        address: c.address.clone(),
+        max_level: c.max_level.min(LEVEL_MAX),
+        link: LinkState::Disconnected,
+        battery: None,
+        rssi: None,
+        base: vec![0; n],
+        pl: PlaylistState { mode: Mode::Loop, items: vec![], status: Status::Stopped, index: 0, pos: 0.0, order: vec![] },
+        run: None,
+        out_f: vec![0.0; n],
+        sent: vec![0; n],
+        last_reply: None,
+        may_be_running: false,
+        missing_noted: false,
+    }
+}
+
+impl Core {
+    pub fn new(toys: &[ToyConf], seed: u64) -> Core {
+        Core {
+            toys: toys.iter().map(toy_from).collect(),
+            session: Session { status: SessionStatus::Stopped, length: 0, elapsed: 0.0, name: None },
+            waveforms: HashMap::new(),
+            patterns: HashMap::new(),
+            last_tick: None,
+            rng: seed | 1,
+            notices: vec![],
+            rev: 1,
+            ws_rev: 0,
+        }
+    }
+
+    fn bump(&mut self) {
+        self.rev += 1;
+    }
+    fn bump_ws(&mut self) {
+        self.rev += 1;
+        self.ws_rev += 1;
+    }
+
+    fn notice(&mut self, level: &'static str, toy: Option<&str>, code: &'static str, message: String) {
+        self.notices.push(Notice { level, toy: toy.map(String::from), code, message });
+    }
+    pub fn take_notices(&mut self) -> Vec<Notice> {
+        std::mem::take(&mut self.notices)
+    }
+
+    pub fn set_library(&mut self, waveforms: HashMap<String, Waveform>, patterns: HashMap<String, Pattern>) {
+        self.waveforms = waveforms;
+        self.patterns = patterns;
+        for t in &mut self.toys {
+            t.missing_noted = false;
+        }
+        self.bump();
+    }
+
+    fn idx(&self, id: &str) -> Result<usize, EngineError> {
+        self.toys.iter().position(|t| t.id == id).ok_or_else(|| EngineError::NotFound(format!("no toy called '{id}'")))
+    }
+    pub fn toy(&self, id: &str) -> Result<&Toy, EngineError> {
+        Ok(&self.toys[self.idx(id)?])
+    }
+
+    fn rand(&mut self) -> u64 {
+        // xorshift64: enough for shuffling
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        x
+    }
+
+    fn make_order(&mut self, len: usize, shuffle: bool) -> Vec<usize> {
+        let mut o: Vec<usize> = (0..len).collect();
+        if shuffle {
+            for i in (1..len).rev() {
+                let j = (self.rand() % (i as u64 + 1)) as usize;
+                o.swap(i, j);
+            }
+        }
+        o
+    }
+
+    // ---- toys ----
+
+    pub fn add_toy(&mut self, c: &ToyConf) -> Result<(), EngineError> {
+        if self.toys.iter().any(|t| t.id == c.id) {
+            return Err(EngineError::Conflict(format!("there is already a toy called '{}'", c.id)));
+        }
+        self.toys.push(toy_from(c));
+        self.bump_ws();
+        Ok(())
+    }
+
+    pub fn remove_toy(&mut self, id: &str) -> Result<(), EngineError> {
+        let i = self.idx(id)?;
+        if self.toys[i].link != LinkState::Disconnected {
+            return Err(EngineError::Conflict("disconnect the toy before forgetting it".into()));
+        }
+        self.toys.remove(i);
+        self.bump_ws();
+        Ok(())
+    }
+
+    pub fn rename_toy(&mut self, id: &str, name: Option<String>, max_level: Option<u8>) -> Result<(), EngineError> {
+        let i = self.idx(id)?;
+        if let Some(n) = name {
+            self.toys[i].name = n;
+        }
+        if let Some(m) = max_level {
+            let t = &mut self.toys[i];
+            t.max_level = m.min(LEVEL_MAX);
+            let mx = t.max_level;
+            for b in &mut t.base {
+                *b = (*b).min(mx);
+            }
+        }
+        self.bump_ws();
+        Ok(())
+    }
+
+    /// The link changed. Returns what to send: a toy that has just connected is always told to stop first.
+    pub fn set_link(&mut self, id: &str, state: LinkState) -> Vec<Effect> {
+        let Ok(i) = self.idx(id) else { return vec![] };
+        let old = self.toys[i].link;
+        if old == state {
+            return vec![];
+        }
+        let mut fx = vec![];
+        let t = &mut self.toys[i];
+        t.link = state;
+        match state {
+            LinkState::Connected => {
+                // never resume by itself: whatever it was doing, it starts stopped
+                t.pl.status = Status::Stopped;
+                t.pl.pos = 0.0;
+                t.run = None;
+                t.out_f = vec![0.0; t.base.len()];
+                t.sent = vec![0; t.base.len()];
+                fx.push(Effect::Stop { toy: t.id.clone() });
+            }
+            LinkState::Lost => {
+                let was_going = old == LinkState::Connected && (t.pl.status == Status::Playing || t.run.is_some() || t.sent.iter().any(|&l| l > 0));
+                if t.pl.status == Status::Playing {
+                    t.pl.status = Status::Paused;
+                }
+                t.run = None;
+                t.out_f = vec![0.0; t.base.len()];
+                t.may_be_running = was_going || old == LinkState::Connected;
+                let (name, tid) = (t.name.clone(), t.id.clone());
+                self.notice("warn", Some(&tid), "link_lost", format!("{name} lost its Bluetooth link. It may still be running; switch it off on the toy."));
+            }
+            LinkState::Disconnected => {
+                if t.pl.status == Status::Playing {
+                    t.pl.status = Status::Paused;
+                }
+                t.run = None;
+            }
+            LinkState::Connecting => {}
+        }
+        self.bump();
+        fx
+    }
+
+    /// A stop reached the toy: it is known to be quiet now.
+    pub fn stop_confirmed(&mut self, id: &str) {
+        if let Ok(i) = self.idx(id)
+            && self.toys[i].may_be_running {
+                self.toys[i].may_be_running = false;
+                self.bump();
+            }
+    }
+
+    pub fn set_battery(&mut self, id: &str, b: u8) {
+        if let Ok(i) = self.idx(id)
+            && self.toys[i].battery != Some(b) {
+                self.toys[i].battery = Some(b);
+                self.bump();
+            }
+    }
+    pub fn set_rssi(&mut self, id: &str, r: Option<i16>) {
+        if let Ok(i) = self.idx(id)
+            && self.toys[i].rssi != r {
+                self.toys[i].rssi = r;
+                self.bump();
+            }
+    }
+    pub fn set_reply(&mut self, id: &str, r: String) {
+        if let Ok(i) = self.idx(id) {
+            self.toys[i].last_reply = Some(r);
+        }
+    }
+
+    // ---- levels ----
+
+    /// Sets the base levels. One number applies to every motor. Returns what was applied and whether it was clamped.
+    pub fn set_base(&mut self, id: &str, levels: &[u8]) -> Result<(Vec<u8>, bool), EngineError> {
+        let i = self.idx(id)?;
+        let t = &mut self.toys[i];
+        let n = t.model.motors();
+        if levels.is_empty() || !(levels.len() == 1 || levels.len() == n) {
+            return Err(EngineError::Invalid(format!("{} takes 1 or {n} levels", t.model.label())));
+        }
+        let mut clamped = false;
+        let applied: Vec<u8> = (0..n)
+            .map(|m| {
+                let want = levels[if levels.len() == 1 { 0 } else { m }];
+                let got = want.min(t.max_level);
+                clamped |= got != want;
+                got
+            })
+            .collect();
+        t.base = applied.clone();
+        self.bump_ws();
+        Ok((applied, clamped))
+    }
+
+    /// Runs the toy at absolute levels for some seconds, then stops it. Takes it over from its playlist meanwhile.
+    pub fn run(&mut self, id: &str, levels: &[u8], secs: u32) -> Result<(Vec<u8>, bool), EngineError> {
+        let i = self.idx(id)?;
+        if !(1..=MAX_ITEM_SECS).contains(&secs) {
+            return Err(EngineError::Invalid(format!("secs must be 1 to {MAX_ITEM_SECS}")));
+        }
+        let t = &mut self.toys[i];
+        if t.link != LinkState::Connected {
+            return Err(EngineError::LinkLost(format!("{} is not connected", t.name)));
+        }
+        let n = t.model.motors();
+        if levels.is_empty() || !(levels.len() == 1 || levels.len() == n) {
+            return Err(EngineError::Invalid(format!("{} takes 1 or {n} levels", t.model.label())));
+        }
+        let mut clamped = false;
+        let applied: Vec<u8> = (0..n)
+            .map(|m| {
+                let want = levels[if levels.len() == 1 { 0 } else { m }];
+                let got = want.min(t.max_level);
+                clamped |= got != want;
+                got
+            })
+            .collect();
+        t.run = Some(Run { levels: applied.clone(), remaining: secs as f64 });
+        self.bump();
+        Ok((applied, clamped))
+    }
+
+    /// Stops one toy: ends a run, stops its playlist, sets its base levels to 0. Returns the effect, if the toy can be reached,
+    /// and whether it could.
+    pub fn stop_toy(&mut self, id: &str) -> Result<(Option<Effect>, bool), EngineError> {
+        let i = self.idx(id)?;
+        let t = &mut self.toys[i];
+        t.run = None;
+        t.pl.status = Status::Stopped;
+        t.pl.pos = 0.0;
+        t.base.iter_mut().for_each(|b| *b = 0);
+        t.out_f = vec![0.0; t.base.len()];
+        let reachable = t.link == LinkState::Connected;
+        let fx = reachable.then(|| {
+            t.sent = vec![0; t.base.len()];
+            Effect::Stop { toy: t.id.clone() }
+        });
+        self.bump_ws();
+        Ok((fx, reachable))
+    }
+
+    /// Stops every toy and the session.
+    pub fn stop_all(&mut self) -> Vec<(String, Option<Effect>, bool)> {
+        self.session.status = SessionStatus::Stopped;
+        self.session.elapsed = 0.0;
+        let ids: Vec<String> = self.toys.iter().map(|t| t.id.clone()).collect();
+        let out = ids.into_iter().filter_map(|id| self.stop_toy(&id).ok().map(|(fx, ok)| (id, fx, ok))).collect();
+        self.bump_ws();
+        out
+    }
+
+    // ---- playlists ----
+
+    pub fn set_playlist(&mut self, id: &str, mode: Mode, mut items: Vec<Item>) -> Result<(), EngineError> {
+        let i = self.idx(id)?;
+        clamp_items(&mut items);
+        let order = self.make_order(items.len(), mode == Mode::Shuffle);
+        let p = &mut self.toys[i].pl;
+        p.mode = mode;
+        p.items = items;
+        p.order = order;
+        p.index = 0;
+        p.pos = 0.0;
+        p.status = Status::Stopped;
+        self.bump_ws();
+        Ok(())
+    }
+
+    pub fn set_mode(&mut self, id: &str, mode: Mode) -> Result<(), EngineError> {
+        let i = self.idx(id)?;
+        let order = self.make_order(self.toys[i].pl.items.len(), mode == Mode::Shuffle);
+        let p = &mut self.toys[i].pl;
+        p.mode = mode;
+        p.order = order;
+        p.index = p.index.min(p.items.len().saturating_sub(1));
+        self.bump_ws();
+        Ok(())
+    }
+
+    pub fn add_item(&mut self, id: &str, item: Item) -> Result<usize, EngineError> {
+        let i = self.idx(id)?;
+        if self.toys[i].pl.items.len() >= MAX_ITEMS {
+            return Err(EngineError::Invalid(format!("a playlist holds at most {MAX_ITEMS} items")));
+        }
+        let mut v = vec![item];
+        clamp_items(&mut v);
+        let (mode, n) = (self.toys[i].pl.mode, self.toys[i].pl.items.len() + 1);
+        let order = self.make_order(n, mode == Mode::Shuffle);
+        let p = &mut self.toys[i].pl;
+        p.items.push(v.remove(0));
+        // a shuffle in progress is not disturbed more than it must be: the new order only takes effect at the next cycle
+        if p.status == Status::Stopped || mode != Mode::Shuffle {
+            p.order = order;
+        } else {
+            p.order.push(n - 1);
+        }
+        self.bump_ws();
+        Ok(n - 1)
+    }
+
+    pub fn patch_item(&mut self, id: &str, index: usize, dur: Option<u32>, level: Option<i32>) -> Result<(), EngineError> {
+        let i = self.idx(id)?;
+        let p = &mut self.toys[i].pl;
+        let it = p.items.get_mut(index).ok_or_else(|| EngineError::NotFound(format!("no item {index}")))?;
+        if let Some(d) = dur {
+            it.dur = d.clamp(1, MAX_ITEM_SECS);
+        }
+        if let Some(l) = level {
+            it.level = l.clamp(-(LEVEL_MAX as i32), LEVEL_MAX as i32);
+        }
+        self.bump_ws();
+        Ok(())
+    }
+
+    pub fn delete_item(&mut self, id: &str, index: usize) -> Result<(), EngineError> {
+        let i = self.idx(id)?;
+        let mode = self.toys[i].pl.mode;
+        let n = self.toys[i].pl.items.len();
+        if index >= n {
+            return Err(EngineError::NotFound(format!("no item {index}")));
+        }
+        let order = self.make_order(n - 1, mode == Mode::Shuffle);
+        let p = &mut self.toys[i].pl;
+        // position in play order of the item being played, so the one after it stays next
+        let playing_slot = p.index;
+        let removed_slot = p.order.iter().position(|&o| o == index);
+        p.items.remove(index);
+        p.order = order;
+        if p.items.is_empty() {
+            p.status = Status::Stopped;
+            p.index = 0;
+            p.pos = 0.0;
+        } else {
+            match removed_slot {
+                Some(s) if s < playing_slot => p.index = playing_slot - 1,
+                Some(s) if s == playing_slot => {
+                    p.pos = 0.0;
+                    p.index = playing_slot.min(p.items.len() - 1);
+                }
+                _ => {}
+            }
+            p.index = p.index.min(p.items.len() - 1);
+        }
+        self.bump_ws();
+        Ok(())
+    }
+
+    /// Moves an item to another place in the list. What is playing keeps playing: the position follows the item.
+    pub fn move_item(&mut self, id: &str, from: usize, to: usize) -> Result<(), EngineError> {
+        let i = self.idx(id)?;
+        let p = &mut self.toys[i].pl;
+        let n = p.items.len();
+        if from >= n || to >= n {
+            return Err(EngineError::NotFound(format!("no item {}", from.max(to))));
+        }
+        if from == to {
+            return Ok(());
+        }
+        // where each old item ends up
+        let mut at: Vec<usize> = (0..n).collect();
+        let it = p.items.remove(from);
+        p.items.insert(to, it);
+        for (old, slot) in at.iter_mut().enumerate() {
+            *slot = if old == from {
+                to
+            } else if from < to && old > from && old <= to {
+                old - 1
+            } else if to < from && old >= to && old < from {
+                old + 1
+            } else {
+                old
+            };
+        }
+        if p.mode == Mode::Shuffle {
+            // the play order is of items: keep each slot on the same item
+            for o in &mut p.order {
+                *o = at[*o];
+            }
+        } else if let Some(&cur) = p.order.get(p.index) {
+            p.order = (0..n).collect();
+            p.index = at[cur];
+        }
+        self.bump_ws();
+        Ok(())
+    }
+
+    /// Plays the playlist (from where it was if paused). Needs a connected toy and at least one item.
+    pub fn play(&mut self, id: &str) -> Result<(), EngineError> {
+        let i = self.idx(id)?;
+        let t = &mut self.toys[i];
+        if t.link != LinkState::Connected {
+            return Err(EngineError::LinkLost(format!("{} is not connected", t.name)));
+        }
+        if t.pl.items.is_empty() {
+            return Err(EngineError::Empty(format!("{} has nothing in its playlist", t.name)));
+        }
+        if t.pl.status == Status::Stopped {
+            t.pl.index = 0;
+            t.pl.pos = 0.0;
+        }
+        t.pl.status = Status::Playing;
+        t.may_be_running = false;
+        self.bump_ws();
+        Ok(())
+    }
+
+    pub fn pause(&mut self, id: &str) -> Result<Vec<Effect>, EngineError> {
+        let i = self.idx(id)?;
+        let t = &mut self.toys[i];
+        let mut fx = vec![];
+        if t.pl.status == Status::Playing {
+            t.pl.status = Status::Paused;
+            t.out_f = vec![0.0; t.base.len()];
+            if t.link == LinkState::Connected {
+                t.sent = vec![0; t.base.len()];
+                fx.push(Effect::Stop { toy: t.id.clone() });
+            }
+        }
+        self.bump_ws();
+        Ok(fx)
+    }
+
+    pub fn jump(&mut self, id: &str, step: Jump) -> Result<(), EngineError> {
+        let i = self.idx(id)?;
+        let p = &mut self.toys[i].pl;
+        let n = p.items.len();
+        if n == 0 {
+            return Err(EngineError::Empty("the playlist is empty".into()));
+        }
+        p.index = match step {
+            Jump::To(k) if k < n => k,
+            Jump::To(k) => return Err(EngineError::NotFound(format!("no item {k}"))),
+            Jump::Next => (p.index + 1) % n,
+            Jump::Prev => (p.index + n - 1) % n,
+        };
+        p.pos = 0.0;
+        self.bump_ws();
+        Ok(())
+    }
+
+    // ---- session ----
+
+    pub fn set_length(&mut self, secs: u32) -> Result<(), EngineError> {
+        if secs > MAX_ITEM_SECS {
+            return Err(EngineError::Invalid(format!("a session is at most {MAX_ITEM_SECS} seconds (8 hours); 0 means until stopped")));
+        }
+        self.session.length = secs;
+        self.bump_ws();
+        Ok(())
+    }
+
+    /// Plays every connected toy's playlist together. Toys that are not connected, or have nothing to play, are left out.
+    pub fn start_session(&mut self) -> Result<usize, EngineError> {
+        let ids: Vec<String> = self.toys.iter().filter(|t| t.link == LinkState::Connected && !t.pl.items.is_empty()).map(|t| t.id.clone()).collect();
+        if ids.is_empty() {
+            return Err(EngineError::Empty("no connected toy has anything to play".into()));
+        }
+        if self.session.status == SessionStatus::Stopped {
+            self.session.elapsed = 0.0;
+            for id in &ids {
+                if let Ok(i) = self.idx(id) {
+                    self.toys[i].pl.status = Status::Stopped;
+                }
+            }
+        }
+        for id in &ids {
+            self.play(id)?;
+        }
+        self.session.status = SessionStatus::Running;
+        self.bump_ws();
+        Ok(ids.len())
+    }
+
+    pub fn pause_session(&mut self) -> Vec<Effect> {
+        let ids: Vec<String> = self.toys.iter().map(|t| t.id.clone()).collect();
+        let fx = ids.iter().filter_map(|id| self.pause(id).ok()).flatten().collect();
+        if self.session.status == SessionStatus::Running {
+            self.session.status = SessionStatus::Paused;
+        }
+        self.bump_ws();
+        fx
+    }
+
+    // ---- time ----
+
+    /// Moves time forward to `now` and returns the writes to make.
+    pub fn tick(&mut self, now: Instant) -> Vec<Effect> {
+        let dt = match self.last_tick.replace(now) {
+            Some(prev) => now.saturating_duration_since(prev).as_secs_f64().min(MAX_DT),
+            None => 0.0,
+        };
+        let mut fx = vec![];
+
+        if self.session.status == SessionStatus::Running {
+            self.session.elapsed += dt;
+            if self.session.length > 0 && self.session.elapsed >= self.session.length as f64 {
+                self.notice("info", None, "session_done", "The session reached its length and every toy was stopped.".into());
+                for (_, f, _) in self.stop_all() {
+                    fx.extend(f);
+                }
+                return fx;
+            }
+        }
+
+        let mut changed = false;
+        for ti in 0..self.toys.len() {
+            let mut stop_now = false;
+            let mut finished = false;
+            let mut wrapped = false;
+            {
+                let t = &mut self.toys[ti];
+                if t.link != LinkState::Connected {
+                    continue;
+                }
+                if let Some(r) = &mut t.run {
+                    r.remaining -= dt;
+                    if r.remaining <= 0.0 {
+                        t.run = None;
+                        stop_now = true;
+                        changed = true;
+                    }
+                } else if t.pl.status == Status::Playing {
+                    t.pl.pos += dt;
+                    let mut guard = 0;
+                    while let Some(item) = t.pl.order.get(t.pl.index).and_then(|&o| t.pl.items.get(o)) {
+                        let d = item.dur as f64;
+                        if t.pl.pos < d || guard > 10_000 {
+                            break;
+                        }
+                        guard += 1;
+                        t.pl.pos -= d;
+                        t.pl.index += 1;
+                        changed = true;
+                        if t.pl.index >= t.pl.items.len() {
+                            t.pl.index = 0;
+                            wrapped = true;
+                            if t.pl.mode == Mode::Once {
+                                t.pl.status = Status::Stopped;
+                                t.pl.pos = 0.0;
+                                finished = true;
+                                stop_now = true;
+                                break;
+                            }
+                        }
+                    }
+                    if t.pl.items.is_empty() {
+                        t.pl.status = Status::Stopped;
+                    }
+                }
+            }
+            // a shuffled list is dealt again after each full cycle
+            if wrapped && self.toys[ti].pl.mode == Mode::Shuffle && !finished {
+                let n = self.toys[ti].pl.items.len();
+                let order = self.make_order(n, true);
+                self.toys[ti].pl.order = order;
+            }
+            if finished {
+                let (id, name) = (self.toys[ti].id.clone(), self.toys[ti].name.clone());
+                self.notice("info", Some(&id), "playlist_done", format!("{name}'s playlist finished."));
+            }
+            if stop_now {
+                let t = &mut self.toys[ti];
+                t.out_f = vec![0.0; t.base.len()];
+                t.sent = vec![0; t.base.len()];
+                fx.push(Effect::Stop { toy: t.id.clone() });
+                continue;
+            }
+
+            // work out the level for each motor
+            let target = self.target(ti);
+            let t = &mut self.toys[ti];
+            let ramp = t.model.ramp();
+            for (m, tg) in target.iter().enumerate() {
+                t.out_f[m] = match ramp {
+                    Some(r) => {
+                        let step = r * dt as f32;
+                        t.out_f[m] + (tg - t.out_f[m]).clamp(-step, step)
+                    }
+                    None => *tg,
+                };
+            }
+            let levels: Vec<u8> = t.out_f.iter().map(|v| v.round().clamp(0.0, t.max_level as f32) as u8).collect();
+            if levels != t.sent {
+                t.sent = levels.clone();
+                fx.push(Effect::Levels { toy: t.id.clone(), levels });
+            }
+        }
+        if changed {
+            self.bump();
+        }
+        fx
+    }
+
+    /// The level each motor is heading for now, as a fraction of a level.
+    fn target(&mut self, ti: usize) -> Vec<f32> {
+        let t = &self.toys[ti];
+        let n = t.model.motors();
+        if let Some(r) = &t.run {
+            return r.levels.iter().map(|&l| l as f32).collect();
+        }
+        if t.pl.status != Status::Playing {
+            return vec![0.0; n];
+        }
+        let Some(item) = t.pl.order.get(t.pl.index).and_then(|&o| t.pl.items.get(o)) else { return vec![0.0; n] };
+        let Some(pat) = self.patterns.get(&item.pat) else {
+            return self.missing(ti, format!("the pattern '{}' is missing", item.pat));
+        };
+        let mut out = Vec::with_capacity(n);
+        for m in 0..n {
+            let Some(track) = pat.tracks.get(m).or(pat.tracks.first()) else { return vec![0.0; n] };
+            let Some(wf) = self.waveforms.get(&track.wf) else {
+                return self.missing(ti, format!("the waveform '{}' is missing", track.wf));
+            };
+            let eff = (t.base[m] as i32 + item.level).clamp(0, t.max_level as i32) as f32;
+            out.push(wave_at(&wf.samples, t.pl.pos, track.speed, track.scale) * eff);
+        }
+        out
+    }
+
+    fn missing(&mut self, ti: usize, what: String) -> Vec<f32> {
+        let t = &mut self.toys[ti];
+        if !t.missing_noted {
+            t.missing_noted = true;
+            let (id, name) = (t.id.clone(), t.name.clone());
+            self.notice("warn", Some(&id), "missing_file", format!("{name}: {what}, so it is playing nothing."));
+        }
+        vec![0.0; self.toys[ti].model.motors()]
+    }
+
+    // ---- reading ----
+
+    pub fn warnings(&self) -> Vec<Value> {
+        let mut w = vec![];
+        let len = self.session.length;
+        for t in &self.toys {
+            if t.pl.items.is_empty() {
+                continue;
+            }
+            let total: u32 = t.pl.items.iter().map(|i| i.dur).sum();
+            if t.pl.mode == Mode::Once && len > 0 && total < len {
+                w.push(json!({"toy": t.id, "code": "ends_early", "message": format!("{} plays its list once and it ends after {} s, before the session's {len} s.", t.name, total)}));
+            }
+            if t.battery.is_some_and(|b| b < LOW_BATTERY) {
+                w.push(json!({"toy": t.id, "code": "low_battery", "message": format!("{}'s battery is at {} %.", t.name, t.battery.unwrap_or(0))}));
+            }
+        }
+        w
+    }
+
+    pub fn toy_json(&self, t: &Toy) -> Value {
+        let activity = if t.run.is_some() {
+            "run"
+        } else if t.pl.status == Status::Playing {
+            "playlist"
+        } else {
+            "idle"
+        };
+        json!({
+            "id": t.id, "name": t.name, "model": t.model, "modelLabel": t.model.label(),
+            "motors": t.model.motor_names(), "address": t.address,
+            "link": t.link, "battery": t.battery, "rssi": t.rssi, "maxLevel": t.max_level,
+            "base": t.base,
+            // what the toy is being sent; unknown while the link is down
+            "output": if t.link == LinkState::Connected { json!(t.sent) } else { Value::Null },
+            "activity": activity,
+            "mayBeRunning": t.may_be_running,
+            "lastReply": t.last_reply,
+            "playlist": {
+                "status": t.pl.status, "mode": t.pl.mode, "index": t.pl.index, "pos": round1(t.pl.pos),
+                "items": t.pl.items,
+            },
+        })
+    }
+
+    pub fn state_json(&self) -> Value {
+        json!({
+            "toys": self.toys.iter().map(|t| self.toy_json(t)).collect::<Vec<_>>(),
+            "session": self.session_json(),
+            "warnings": self.warnings(),
+        })
+    }
+
+    pub fn session_json(&self) -> Value {
+        json!({"status": self.session.status, "length": self.session.length, "elapsed": round1(self.session.elapsed), "name": self.session.name})
+    }
+
+    /// The small message sent four times a second.
+    pub fn tick_json(&self) -> Value {
+        json!({
+            "session": {"status": self.session.status, "elapsed": round1(self.session.elapsed)},
+            "toys": self.toys.iter().map(|t| json!({
+                "id": t.id,
+                "output": if t.link == LinkState::Connected { json!(t.sent) } else { Value::Null },
+                "index": t.pl.index, "pos": round1(t.pl.pos), "status": t.pl.status,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    /// The playlists in use, for the workspace file. Levels are never saved.
+    pub fn workspace(&self) -> crate::store::Workspace {
+        crate::store::Workspace {
+            version: 1,
+            length: self.session.length,
+            toys: self.toys.iter().map(|t| SessionToy { toy: t.id.clone(), base: vec![0; t.model.motors()], mode: t.pl.mode, items: t.pl.items.clone() }).collect(),
+        }
+    }
+
+    /// Puts back what `workspace()` saved: playlists and the length, stopped, with every level at 0.
+    pub fn restore(&mut self, w: &crate::store::Workspace) {
+        self.session.length = w.length.min(MAX_ITEM_SECS);
+        for st in &w.toys {
+            if self.idx(&st.toy).is_ok() {
+                let _ = self.set_playlist(&st.toy, st.mode, st.items.clone());
+            }
+        }
+        self.bump();
+    }
+
+    /// Replaces every toy's playlist and base levels (a session being loaded). Starts nothing.
+    pub fn load_session(&mut self, s: &SessionFile) -> Vec<String> {
+        let mut skipped = vec![];
+        self.session.length = s.length.min(MAX_ITEM_SECS);
+        self.session.name = Some(s.name.clone());
+        self.session.status = SessionStatus::Stopped;
+        self.session.elapsed = 0.0;
+        for st in &s.toys {
+            if self.idx(&st.toy).is_err() {
+                skipped.push(st.toy.clone());
+                continue;
+            }
+            let model = self.toys[self.idx(&st.toy).unwrap_or(0)].model;
+            if st.items.len() <= MAX_ITEMS {
+                let _ = self.set_playlist(&st.toy, st.mode, st.items.clone());
+            }
+            let base: Vec<u8> = if st.base.is_empty() { vec![0] } else { st.base.clone() };
+            let _ = self.set_base(&st.toy, &base[..base.len().min(model.motors())]);
+        }
+        self.bump_ws();
+        skipped
+    }
+
+    pub fn session_file(&self, name: &str) -> SessionFile {
+        SessionFile {
+            version: 1,
+            name: name.to_string(),
+            length: self.session.length,
+            toys: self.toys.iter().map(|t| SessionToy { toy: t.id.clone(), base: t.base.clone(), mode: t.pl.mode, items: t.pl.items.clone() }).collect(),
+        }
+    }
+
+    pub fn is_playing_any(&self) -> bool {
+        self.toys.iter().any(|t| t.link == LinkState::Connected && (t.pl.status == Status::Playing || t.run.is_some()))
+    }
+
+    /// Patterns and playlists in use by a toy's playlist, for refusing to delete them.
+    pub fn pattern_in_use(&self, slug: &str) -> Vec<String> {
+        self.toys.iter().filter(|t| t.pl.items.iter().any(|i| i.pat == slug)).map(|t| format!("the playlist of {}", t.name)).collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Jump {
+    To(usize),
+    Next,
+    Prev,
+}
+
+fn round1(x: f64) -> f64 {
+    (x * 10.0).round() / 10.0
+}
+
+/// The waveform's value at `pos` seconds into the item, as a fraction 0..=1 (strength applied); the curve loops.
+pub fn wave_at(samples: &[u8], pos: f64, speed: f32, scale: f32) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let i = (pos * speed as f64 * HZ).floor() as usize % samples.len();
+    samples[i] as f32 / 100.0 * (scale / 100.0)
+}
+
+/// Length of time, for the tests.
+pub fn secs(s: f64) -> Duration {
+    Duration::from_secs_f64(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::defaults;
+
+    fn conf(id: &str, model: Model) -> ToyConf {
+        ToyConf { id: id.into(), name: id.to_uppercase(), model, max_level: model.default_max(), link: "local".into(), address: format!("addr-{id}"), auto_connect: true }
+    }
+
+    fn core(toys: &[(&str, Model)]) -> Core {
+        let confs: Vec<ToyConf> = toys.iter().map(|(i, m)| conf(i, *m)).collect();
+        let mut c = Core::new(&confs, 12345);
+        c.set_library(defaults::waveforms().into_iter().map(|(s, w)| (s.to_string(), w)).collect(), defaults::patterns().into_iter().map(|(s, p)| (s.to_string(), p)).collect());
+        for (i, _) in toys {
+            c.set_link(i, LinkState::Connected);
+        }
+        c
+    }
+
+    fn item(pat: &str, dur: u32, level: i32) -> Item {
+        Item { pat: pat.into(), dur, level }
+    }
+
+    /// Runs `secs` seconds in 100 ms ticks from `t0`, returning the effects in order and the new time.
+    fn run_for(c: &mut Core, t0: Instant, secs: f64) -> (Vec<Effect>, Instant) {
+        let mut out = vec![];
+        let mut t = t0;
+        let steps = (secs * 10.0).round() as u64;
+        for _ in 0..steps {
+            t += secs_d(0.1);
+            out.extend(c.tick(t));
+        }
+        (out, t)
+    }
+    /// The first tick, which starts the clock; its writes count.
+    fn begin(c: &mut Core) -> (Vec<Effect>, Instant) {
+        let t0 = Instant::now();
+        (c.tick(t0), t0)
+    }
+    fn secs_d(s: f64) -> Duration {
+        secs(s)
+    }
+    fn last_levels(fx: &[Effect], toy: &str) -> Option<Vec<u8>> {
+        fx.iter().rev().find_map(|e| match e {
+            Effect::Levels { toy: t, levels } if t == toy => Some(levels.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn plays_a_pattern_at_the_base_level() {
+        let mut c = core(&[("h", Model::Hush)]);
+        c.set_base("h", &[10]).unwrap();
+        c.set_playlist("h", Mode::Loop, vec![item("steady", 5, 0)]).unwrap();
+        c.play("h").unwrap();
+        let (mut fx, t0) = begin(&mut c);
+        fx.extend(run_for(&mut c, t0, 1.0).0);
+        // the steady waveform is 70 %, so 10 x 0.7 = 7
+        assert_eq!(last_levels(&fx, "h"), Some(vec![7]));
+        assert_eq!(fx.len(), 1, "written once, not every tick");
+    }
+
+    #[test]
+    fn level_offset_and_max_are_applied() {
+        let mut c = core(&[("h", Model::Hush)]);
+        c.set_base("h", &[10]).unwrap();
+        c.set_playlist("h", Mode::Loop, vec![item("steady", 5, 5)]).unwrap();
+        c.play("h").unwrap();
+        let (mut fx, t0) = begin(&mut c);
+        fx.extend(run_for(&mut c, t0, 1.0).0);
+        assert_eq!(last_levels(&fx, "h"), Some(vec![11])); // 15 x 0.7 = 10.5, rounded
+        c.rename_toy("h", None, Some(8)).unwrap();
+        let (fx, _) = run_for(&mut c, t0 + secs(1.0), 1.0);
+        assert_eq!(last_levels(&fx, "h"), Some(vec![6])); // the limit is 8 now, and 8 x 0.7 = 5.6
+    }
+
+    #[test]
+    fn base_levels_are_clamped_and_reported() {
+        let mut c = core(&[("e", Model::Edge)]);
+        c.rename_toy("e", None, Some(12)).unwrap();
+        assert_eq!(c.set_base("e", &[20, 5]).unwrap(), (vec![12, 5], true));
+        assert_eq!(c.set_base("e", &[3]).unwrap(), (vec![3, 3], false));
+        assert!(c.set_base("e", &[1, 2, 3]).is_err());
+        assert!(c.set_base("nope", &[1]).is_err());
+    }
+
+    #[test]
+    fn edge_second_track_drives_second_motor() {
+        let mut c = core(&[("e", Model::Edge)]);
+        c.set_base("e", &[10, 10]).unwrap();
+        // alternate: both tides, the second at 60 % strength
+        c.set_playlist("e", Mode::Loop, vec![item("alternate", 60, 0)]).unwrap();
+        c.play("e").unwrap();
+        let t0 = Instant::now();
+        c.tick(t0);
+        let (fx, _) = run_for(&mut c, t0, 6.0);
+        let l = last_levels(&fx, "e").unwrap();
+        // at 6 s the tide is at its peak (100 %): 10 and 10 x 0.6
+        assert_eq!(l, vec![10, 6]);
+    }
+
+    #[test]
+    fn once_mode_finishes_and_stops() {
+        let mut c = core(&[("h", Model::Hush)]);
+        c.set_base("h", &[10]).unwrap();
+        c.set_playlist("h", Mode::Once, vec![item("steady", 3, 0), item("steady", 2, 0)]).unwrap();
+        c.play("h").unwrap();
+        let t0 = Instant::now();
+        c.tick(t0);
+        let (fx, _) = run_for(&mut c, t0, 6.0);
+        assert!(fx.iter().any(|e| matches!(e, Effect::Stop { toy } if toy == "h")));
+        assert_eq!(c.toy("h").unwrap().pl.status, Status::Stopped);
+        assert!(c.take_notices().iter().any(|n| n.code == "playlist_done"));
+    }
+
+    #[test]
+    fn loop_does_not_drift_over_eight_hours() {
+        let mut c = core(&[("h", Model::Hush)]);
+        c.set_base("h", &[10]).unwrap();
+        c.set_playlist("h", Mode::Loop, vec![item("steady", 30, 0), item("tease", 30, 0), item("beat", 30, 0)]).unwrap();
+        c.play("h").unwrap();
+        let t0 = Instant::now();
+        c.tick(t0);
+        let (_, _) = run_for(&mut c, t0, 8.0 * 3600.0 + 45.0);
+        let t = c.toy("h").unwrap();
+        // 8 h is a whole number of 90 s cycles, so we are 45 s in: item 1, 15 s in
+        assert_eq!(t.pl.index, 1);
+        assert!((t.pl.pos - 15.0).abs() < 0.05, "pos {}", t.pl.pos);
+    }
+
+    #[test]
+    fn shuffle_plays_each_item_once_per_cycle() {
+        let mut c = core(&[("h", Model::Hush)]);
+        c.set_base("h", &[10]).unwrap();
+        c.set_playlist("h", Mode::Shuffle, (0..5).map(|i| item("steady", 10 + i, 0)).collect()).unwrap();
+        c.play("h").unwrap();
+        let t0 = Instant::now();
+        c.tick(t0);
+        let mut seen = std::collections::HashSet::new();
+        let mut t = t0;
+        let mut last = usize::MAX;
+        // 5 items: 10+11+12+13+14 = 60 s
+        for _ in 0..599 {
+            t += secs(0.1);
+            c.tick(t);
+            let p = &c.toy("h").unwrap().pl;
+            if p.index != last {
+                last = p.index;
+                seen.insert(p.order[p.index]);
+            }
+        }
+        assert_eq!(seen.len(), 5);
+    }
+
+    #[test]
+    fn machine_ramps_gradually_and_stops_at_once() {
+        let mut c = core(&[("m", Model::Machine)]);
+        c.set_base("m", &[8]).unwrap();
+        c.set_playlist("m", Mode::Loop, vec![item("steady", 60, 0)]).unwrap();
+        c.play("m").unwrap();
+        let t0 = Instant::now();
+        c.tick(t0);
+        // steady is 70 %: 8 x 0.7 = 5.6, but it may rise only 2 levels a second
+        let (fx, t1) = run_for(&mut c, t0, 1.0);
+        let after_1s = last_levels(&fx, "m").unwrap()[0];
+        assert!(after_1s <= 2);
+        let (fx, t2) = run_for(&mut c, t1, 4.0);
+        assert_eq!(last_levels(&fx, "m"), Some(vec![6]));
+        // each step up is at most one level
+        let mut prev = after_1s as i32;
+        for e in &fx {
+            if let Effect::Levels { levels, .. } = e {
+                assert!((levels[0] as i32 - prev).abs() <= 1);
+                prev = levels[0] as i32;
+            }
+        }
+        let (fx, reached) = c.stop_toy("m").unwrap();
+        assert!(reached && fx == Some(Effect::Stop { toy: "m".into() }));
+        let (fx, _) = run_for(&mut c, t2, 0.5);
+        assert!(fx.is_empty()); // nothing more is sent: it is stopped
+        assert_eq!(c.toy("m").unwrap().base, vec![0]);
+    }
+
+    #[test]
+    fn lost_link_pauses_warns_and_never_resumes() {
+        let mut c = core(&[("h", Model::Hush)]);
+        c.set_base("h", &[10]).unwrap();
+        c.set_playlist("h", Mode::Loop, vec![item("steady", 60, 0)]).unwrap();
+        c.play("h").unwrap();
+        let t0 = Instant::now();
+        c.tick(t0);
+        let (_, t1) = run_for(&mut c, t0, 2.0);
+        c.take_notices();
+        assert!(c.set_link("h", LinkState::Lost).is_empty());
+        let t = c.toy("h").unwrap();
+        assert_eq!((t.pl.status, t.may_be_running), (Status::Paused, true));
+        assert!(c.take_notices().iter().any(|n| n.code == "link_lost" && n.message.contains("may still be running")));
+        // while the link is down nothing is written
+        let (fx, t2) = run_for(&mut c, t1, 3.0);
+        assert!(fx.is_empty());
+        // reconnecting sends a stop first and does not resume
+        let fx = c.set_link("h", LinkState::Connected);
+        assert_eq!(fx, vec![Effect::Stop { toy: "h".into() }]);
+        let (fx, _) = run_for(&mut c, t2, 3.0);
+        assert!(fx.is_empty());
+        assert_ne!(c.toy("h").unwrap().pl.status, Status::Playing);
+        // the stop reaching it clears the warning
+        c.stop_confirmed("h");
+        assert!(!c.toy("h").unwrap().may_be_running);
+    }
+
+    #[test]
+    fn stop_all_zeroes_everything_and_says_who_was_reached() {
+        let mut c = core(&[("e", Model::Edge), ("h", Model::Hush)]);
+        c.set_link("h", LinkState::Lost);
+        c.set_base("e", &[10, 10]).unwrap();
+        c.set_base("h", &[10]).unwrap();
+        c.set_playlist("e", Mode::Loop, vec![item("steady", 60, 0)]).unwrap();
+        c.play("e").unwrap();
+        let r = c.stop_all();
+        let reached: Vec<(String, bool)> = r.iter().map(|(i, _, ok)| (i.clone(), *ok)).collect();
+        assert_eq!(reached, vec![("e".to_string(), true), ("h".to_string(), false)]);
+        assert!(r.iter().all(|(id, fx, _)| (id == "e") == fx.is_some()));
+        assert!(c.toys.iter().all(|t| t.base.iter().all(|&b| b == 0) && t.pl.status == Status::Stopped));
+    }
+
+    #[test]
+    fn run_applies_levels_then_stops() {
+        let mut c = core(&[("e", Model::Edge)]);
+        assert_eq!(c.run("e", &[8, 25], 3).unwrap(), (vec![8, 20], true));
+        let (mut fx, t0) = begin(&mut c);
+        fx.extend(run_for(&mut c, t0, 4.0).0);
+        assert_eq!(last_levels(&fx, "e"), Some(vec![8, 20]));
+        assert!(matches!(fx.last(), Some(Effect::Stop { .. })));
+        assert_eq!(c.run("e", &[1], 0), Err(EngineError::Invalid("secs must be 1 to 28800".into())));
+        c.set_link("e", LinkState::Lost);
+        assert!(matches!(c.run("e", &[1], 5), Err(EngineError::LinkLost(_))));
+    }
+
+    #[test]
+    fn session_ends_at_its_length() {
+        let mut c = core(&[("h", Model::Hush)]);
+        c.set_base("h", &[10]).unwrap();
+        c.set_playlist("h", Mode::Loop, vec![item("steady", 60, 0)]).unwrap();
+        c.set_length(5).unwrap();
+        assert_eq!(c.start_session().unwrap(), 1);
+        let t0 = Instant::now();
+        c.tick(t0);
+        let (fx, _) = run_for(&mut c, t0, 6.0);
+        assert!(matches!(fx.last(), Some(Effect::Stop { .. })));
+        assert_eq!(c.session.status, SessionStatus::Stopped);
+        assert!(c.take_notices().iter().any(|n| n.code == "session_done"));
+        assert!(c.set_length(8 * 3600 + 1).is_err());
+        assert!(c.set_length(8 * 3600).is_ok());
+    }
+
+    #[test]
+    fn nothing_starts_without_a_connected_toy_with_items() {
+        let mut c = core(&[("h", Model::Hush)]);
+        assert!(matches!(c.start_session(), Err(EngineError::Empty(_))));
+        assert!(matches!(c.play("h"), Err(EngineError::Empty(_))));
+        c.set_playlist("h", Mode::Loop, vec![item("steady", 5, 0)]).unwrap();
+        c.set_link("h", LinkState::Disconnected);
+        assert!(matches!(c.play("h"), Err(EngineError::LinkLost(_))));
+        // loading a session starts nothing, only sets base levels
+        c.set_link("h", LinkState::Connected);
+        let s = SessionFile { version: 1, name: "S".into(), length: 600, toys: vec![SessionToy { toy: "h".into(), base: vec![9], mode: Mode::Loop, items: vec![item("steady", 5, 0)] }, SessionToy { toy: "gone".into(), base: vec![1], mode: Mode::Loop, items: vec![] }] };
+        let skipped = c.load_session(&s);
+        assert_eq!(skipped, vec!["gone".to_string()]);
+        let t = c.toy("h").unwrap();
+        assert_eq!((t.base.clone(), t.pl.status), (vec![9], Status::Stopped));
+        let t0 = Instant::now();
+        c.tick(t0);
+        let (fx, _) = run_for(&mut c, t0, 2.0);
+        assert!(fx.is_empty());
+    }
+
+    #[test]
+    fn deleting_items_keeps_playing_sensibly() {
+        let mut c = core(&[("h", Model::Hush)]);
+        c.set_playlist("h", Mode::Loop, vec![item("steady", 10, 0), item("tease", 10, 0), item("beat", 10, 0)]).unwrap();
+        c.play("h").unwrap();
+        c.jump("h", Jump::To(2)).unwrap();
+        c.delete_item("h", 0).unwrap();
+        assert_eq!(c.toy("h").unwrap().pl.index, 1); // still on "beat"
+        c.delete_item("h", 1).unwrap();
+        assert_eq!(c.toy("h").unwrap().pl.index, 0);
+        c.delete_item("h", 0).unwrap();
+        assert_eq!(c.toy("h").unwrap().pl.status, Status::Stopped);
+        assert!(c.delete_item("h", 0).is_err());
+    }
+
+    #[test]
+    fn moving_an_item_keeps_the_playing_one_playing() {
+        let mut c = core(&[("h", Model::Hush)]);
+        let names = |c: &Core| c.toy("h").unwrap().pl.items.iter().map(|i| i.pat.clone()).collect::<Vec<_>>();
+        c.set_playlist("h", Mode::Loop, vec![item("steady", 10, 0), item("tease", 10, 0), item("beat", 10, 0), item("flutter", 10, 0)]).unwrap();
+        c.play("h").unwrap();
+        c.jump("h", Jump::To(1)).unwrap(); // "tease"
+        c.move_item("h", 3, 0).unwrap(); // flutter to the front
+        assert_eq!(names(&c), ["flutter", "steady", "tease", "beat"]);
+        assert_eq!(c.toy("h").unwrap().pl.index, 2, "still on tease");
+        c.move_item("h", 2, 3).unwrap(); // the playing one moves
+        assert_eq!(names(&c), ["flutter", "steady", "beat", "tease"]);
+        assert_eq!(c.toy("h").unwrap().pl.index, 3);
+        c.move_item("h", 0, 2).unwrap();
+        assert_eq!(names(&c), ["steady", "beat", "flutter", "tease"]);
+        assert_eq!(c.toy("h").unwrap().pl.index, 3);
+        assert_eq!(c.toy("h").unwrap().pl.status, Status::Playing);
+        assert!(c.move_item("h", 0, 9).is_err());
+        // shuffled: the item being played stays the item being played
+        c.set_mode("h", Mode::Shuffle).unwrap();
+        let cur = |c: &Core| { let p = &c.toy("h").unwrap().pl; p.items[p.order[p.index]].pat.clone() };
+        let before = cur(&c);
+        c.move_item("h", 0, 3).unwrap();
+        assert_eq!(cur(&c), before);
+    }
+
+    #[test]
+    fn warnings_for_early_end_and_low_battery() {
+        let mut c = core(&[("h", Model::Hush)]);
+        c.set_playlist("h", Mode::Once, vec![item("steady", 60, 0)]).unwrap();
+        c.set_length(3600).unwrap();
+        c.set_battery("h", 12);
+        let codes: Vec<String> = c.warnings().iter().map(|w| w["code"].as_str().unwrap().to_string()).collect();
+        assert_eq!(codes, ["ends_early", "low_battery"]);
+    }
+
+    #[test]
+    fn a_missing_pattern_plays_nothing_and_says_so() {
+        let mut c = core(&[("h", Model::Hush)]);
+        c.set_base("h", &[10]).unwrap();
+        c.set_playlist("h", Mode::Loop, vec![item("gone", 10, 0)]).unwrap();
+        c.play("h").unwrap();
+        let t0 = Instant::now();
+        c.tick(t0);
+        let (fx, _) = run_for(&mut c, t0, 2.0);
+        assert!(fx.is_empty());
+        let n = c.take_notices();
+        assert_eq!(n.iter().filter(|n| n.code == "missing_file").count(), 1);
+    }
+}
