@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lovense console</title>
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <span class="brand">
+      <svg class="icon brand-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h3.5l2-6.5 3.5 13 3-9.5 1.8 5 1.7-2H22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span class="brand-name">Lovense console</span>
+    </span>
+    <span class="link-status" id="linkStatus" role="status" aria-live="polite"><span class="dot warn" id="linkDot"></span><span id="linkTxt">Connecting to the server…</span></span>
+    <div class="topbar-actions">
+      <div class="seg" id="viewSeg" role="group" aria-label="View">
+        <button type="button" data-view="console" class="on">Console</button>
+        <button type="button" data-view="library">Library</button>
+      </div>
+      <button type="button" class="btn btn-icon" id="btnSettings" aria-label="Settings" title="Settings"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></g></svg></button>
+      <button type="button" class="btn btn-icon" id="btnTheme" aria-label="Switch theme"></button>
+      <button type="button" class="btn btn-stop" id="btnStopAll" title="Stop every toy and set every level to 0 (Esc)">&#9632; Stop</button>
+    </div>
+  </div>
+</header>
+
+<main class="deck" id="viewConsole">
+  <aside class="rail">
+    <div id="toyCards"></div>
+    <section class="rail-sec">
+      <button type="button" class="btn btn-block" id="btnScan">Look for toys</button>
+      <p class="fine" id="scanNote">Switch a toy on so that its light blinks, then look for it.</p>
+    </section>
+  </aside>
+
+  <div class="workspace">
+    <section class="panel">
+      <div class="panel-head">
+        <div>
+          <h2>Session</h2>
+          <p class="fine" id="sessSummary"></p>
+        </div>
+        <div class="row">
+          <div class="field"><span class="label">Length</span>
+            <div class="stepper"><button type="button" id="lenDown" aria-label="Shorter">&minus;</button><span id="sessLen"></span><button type="button" id="lenUp" aria-label="Longer">+</button></div>
+          </div>
+          <details class="menu" id="sessMenu"><summary class="btn">Saved sessions</summary><div class="menu-body"></div></details>
+        </div>
+      </div>
+      <div class="transport">
+        <button type="button" class="btn btn-ink btn-play" id="btnSession"></button>
+        <button type="button" class="btn btn-square" id="btnSessionStop" aria-label="Stop session">&#9632;</button>
+        <div class="sess-run">
+          <div class="row between"><span class="label" id="sessStatus"></span><span class="num clock" id="sessClock"></span></div>
+          <div class="bar"><i id="sessBar"></i></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="timeline">
+      <div class="panel-head">
+        <div><h2>Plan</h2><p class="fine" id="tlHint"></p></div>
+        <p class="fine">Each colour is a pattern. The white line is where each toy is now.</p>
+      </div>
+      <ul class="warnlist" id="sessWarn" hidden></ul>
+      <div id="tlRows"></div>
+    </section>
+
+    <div class="row between">
+      <h2>Toys</h2>
+      <div class="seg" id="toySeg" role="group" aria-label="Toy shown"></div>
+    </div>
+    <div id="toyPanels"></div>
+  </div>
+</main>
+
+<main class="lib" id="viewLibrary" hidden>
+  <section class="panel">
+    <div class="panel-head">
+      <div>
+        <h2>Library</h2>
+        <p class="fine">A <b>waveform</b> is one curve of amplitude over time. A <b>pattern</b> assigns a waveform to each motor of a toy. Playlists play patterns.</p>
+      </div>
+      <div class="row">
+        <div class="seg" id="libSeg" role="group" aria-label="Library"><button type="button" data-kind="waveforms" class="on">Waveforms</button><button type="button" data-kind="patterns">Patterns</button></div>
+        <button type="button" class="btn" id="btnNew"></button>
+      </div>
+    </div>
+    <div class="drop" id="drop">
+      <div>
+        <strong id="dropTitle"></strong>
+        <p class="fine" id="dropHelp"></p>
+      </div>
+      <div class="row">
+        <label class="btn btn-ink">Choose file<input type="file" id="file" accept=".json,.csv,.funscript,.txt" hidden multiple></label>
+      </div>
+    </div>
+    <div class="seg lib-filter" id="libFilter" role="group" aria-label="Show patterns for"></div>
+    <div class="lib-grid" id="libGrid"></div>
+  </section>
+  <section class="panel" id="detail" hidden></section>
+</main>
+
+<dialog id="dlg" class="dlg"></dialog>
+<dialog id="sheet" class="sheet"></dialog>
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<script src="js/app.js"></script>
+</body>
+</html>
