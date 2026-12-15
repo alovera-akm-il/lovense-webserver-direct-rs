@@ -36,8 +36,8 @@ impl Awake {
     /// Holds the lock while `want` is true and releases it when it is false. Returns a message the first time the lock is refused.
     pub fn update(&mut self, want: bool) -> Option<String> {
         let mut note = None;
-        if let Some(c) = &mut self.child {
-            if !matches!(c.try_wait(), Ok(None)) {
+        if let Some(c) = &mut self.child
+            && !matches!(c.try_wait(), Ok(None)) {
                 // it ended by itself: refused if it did so at once
                 let quick = self.started.is_some_and(|s| s.elapsed() < REFUSED_WITHIN);
                 self.child = None;
@@ -47,7 +47,6 @@ impl Awake {
                     warn!("{}", note.as_deref().unwrap_or(""));
                 }
             }
-        }
         match (want, self.child.is_some()) {
             (true, false) if self.failed_at.is_none_or(|t| t.elapsed() >= RETRY_AFTER) => {
                 let spawned = Command::new("systemd-inhibit")
