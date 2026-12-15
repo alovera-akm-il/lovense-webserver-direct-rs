@@ -194,9 +194,11 @@ them. For phase 1:
 
 ### Staying up
 
-- **Service:** a systemd user service, installed by a script like the DG-LAB
-  console's: restarted 5 seconds after a crash, and given up on after five quick
-  failures in two minutes instead of looping.
+- **Service:** a systemd user service, installed by `scripts/service/install.sh`
+  (removed by `uninstall.sh`; see the README): restarted 5 seconds after a crash,
+  and given up on after five quick failures in two minutes instead of looping.
+  It is given 15 seconds to stop, because a stop on shutdown tells every toy to
+  stop first (up to 6 seconds).
 - **Stop on startup (`stopOnStart`, default on):** after starting, the program
   finds each toy in `preferences.json` that is advertising, connects, sends
   `Vibrate:0;` and logs it. A toy that is out of range, off, or connected to
@@ -276,24 +278,31 @@ Built and tested with simulated toys (`cargo test`: unit tests, and `tests/api.r
 through HTTP) and in a browser against the simulator: the engine, saved files,
 uploads, the API, the event stream and the page.
 
-Tried on the real Hush 2 over `hci0`: finding it by its service, connecting (the
-first attempt failed with "abort by local" and the automatic retry worked), model
-and firmware, battery, live signal strength, the stop sent on connecting, and the
-stop sent on shutdown. **Not yet driven on a real toy through this program**
-(no level above 0 has been sent by it), and the Edge 2 was off.
+Tried on a real Hush 2 and a real Edge 2 over `hci0`: finding each by its
+service, connecting (once the first attempt failed with "abort by local" and the
+automatic retry worked), model and firmware, battery, live signal strength, the
+stop sent on connecting, levels on each motor of the Edge on its own, playlists,
+per-toy stop, stop-all, and the stop sent on shutdown. Both toys were also
+connected, driven and stopped at the same time from one adapter, each running its
+own playlist in one session.
 
-Not built yet: the systemd user service and its installer, the ESP32 relay
-(phase 2), and the items below.
+The Python client and command line (`scripts/lovensectl.py`, documented in
+`scripts/README.md`) are built, and tested against the real server with simulated
+toys (73 tests); they have not been run against real toys. The systemd user service and its installer (`scripts/service/`) are built and
+tested against a fake `systemctl`, and the program was run under the user manager
+(scan and a clean stop). Installing it for real, and a toy driven by the service,
+has not been done yet.
+
+Not built yet: the ESP32 relay (phase 2), and the items below.
 
 ## Not yet verified
 
 1. Whether links, adapters and batteries hold for hours: all testing so far was under 10 minutes at a time.
 2. Whether a stop on startup reaches a toy that lost its link while it was running. Once, a toy kept vibrating on and off after its link was lost, and no stop could reach it.
-3. Two toys connected and driven at once from one adapter.
-4. How often a toy accepts commands. Ten a second is assumed only as an upper
+3. How often a toy accepts commands. Ten a second is assumed only as an upper
    bound; testing so far wrote at most about once a second.
-5. Whether the Mini Sex Machine really takes `Vibrate:n;` (only from buttplug's code).
-6. How many toys an ESP32 can hold at once, and its range here.
+4. Whether the Mini Sex Machine really takes `Vibrate:n;` (only from buttplug's code).
+5. How many toys an ESP32 can hold at once, and its range here.
 
 ## Not in this design yet
 

@@ -1,9 +1,10 @@
 # HTTP API: design and what scripts need
 
-**Status: built** in `src/api.rs` and tested through HTTP (`tests/api.rs`). A
-Python client and a command-line tool are **not** built (see the end). This
-says what the API offers so that scripts, in Python or anything else, can do
-everything the web page does. See [DESIGN.md](DESIGN.md) for the program around it.
+**Status: built** in `src/api.rs` and tested through HTTP (`tests/api.rs`). The
+Python client and command-line tool, [`scripts/lovensectl.py`](../scripts/README.md),
+are built too. This says what the API offers so that scripts, in Python or
+anything else, can do everything the web page does. See [DESIGN.md](DESIGN.md)
+for the program around it.
 
 ## Goals
 
@@ -178,7 +179,7 @@ Kinds: `waveforms`, `patterns`, `playlists`, `sessions`. They are the folders un
 | `GET /library/{kind}/{slug}` | The saved file, as JSON |
 | `PUT /library/{kind}/{slug}` | Creates or replaces, with the file's JSON as the body |
 | `DELETE /library/{kind}/{slug}` | Deletes. Refused with `in_use` if something refers to it |
-| `POST /library/{waveforms\|patterns}/import?format=csv&name=Swell` | Reads an uploaded file (the body) in `csv`, `funscript`, `json` or `txt`, and saves it |
+| `POST /library/{waveforms\|patterns}/import?format=csv&name=Swell` | Reads an uploaded file (the body) in `csv`, `funscript`, `json` or `txt`, and saves it. Replies `{"waveforms": ["swell"]}`, and for a pattern also `"pattern": "swell"` |
 | `POST /library/playlists/{slug}/load?toy={id}` | Puts a saved playlist on a toy. Starts nothing |
 | `POST /library/sessions/{slug}/load` | Replaces every toy's playlist and sets base levels. Starts nothing |
 | `POST /toys/{id}/playlist/save` `{"name": "..."}` | Saves a toy's current playlist |
@@ -232,10 +233,11 @@ reworded. Extra fields give detail.
 
 ## What a script needs
 
-These are the requirements for the Python client, and any other, that comes later.
-None of it is built.
+These were the requirements for the Python client, and any other.
+[`scripts/lovensectl.py`](../scripts/README.md) meets them; `curl` and any other
+language can use the API directly.
 
-**The API must provide**
+**The API provides**
 
 - Every action in the page, as an HTTP request.
 - A full state snapshot, so a script can check what is true rather than guess.
@@ -243,35 +245,31 @@ None of it is built.
 - Errors that can be told apart by `code`.
 - Answers that include what was applied and whether a stop reached the toy.
 
-**A Python client should**
+**The Python client (`lovensectl.Client`)**
 
-- Need only Python 3.8 or newer and no installed packages.
-- Take the address and token from arguments or from `LOVENSE_URL` and
-  `LOVENSE_TOKEN`.
-- Turn an error reply into an exception that carries `code`, `message` and the
-  extra fields, and turn an unreachable server into a different exception.
-- Offer **a "safely" block that sends a stop when it ends**, however it ends: a
-  finished script, an error, or Ctrl-C. It should print a warning when a stop did
-  not reach a toy.
-- Offer waiting: until a toy stops running, or until the state matches a test,
-  using the event stream.
-- Read the event stream and give each event as a name and a parsed body.
-- Upload a file for import, and not read the whole library to find one item.
-- Follow the same safety rules: never start from a load, and never retry a
-  command that might have worked without checking the state first.
+- Needs only Python 3.8 or newer and no installed packages.
+- Takes the address and token from arguments or from `LOVENSE_URL` and
+  `LOVENSE_TOKEN`, and otherwise from this computer's `preferences.json`
+  (the token only when no address was given).
+- Turns an error reply into `ApiError`, which carries `code`, `message`, `status`
+  and the extra fields, and an unreachable server into `ServerUnreachable`.
+- Offers **`safely()`, a block that sends a stop when it ends**, however it ends:
+  a finished script, an error, Ctrl-C or SIGTERM. It warns, and raises
+  `StopNotReached`, when a stop did not reach a toy.
+- Offers `wait_until` and `wait_toy`, using the event stream, and `events()`, which
+  gives each event as a name and a parsed body.
+- Uploads a file for import, and reads one item of the library, not all of it.
+- Follows the same safety rules: it never starts from a load, and never retries a
+  command that might have worked.
 
-**A command-line tool, later, should also**
+**The command line (`lovensectl.py`)**
 
-- Cover everything in the API, with one command each.
-- Print one plain line for what happened, and a `--json` option for scripts.
-- Use exit codes: 0 done, 1 not done or the state did not change, 2 a bad
-  request, 3 could not reach the server, 4 a stop did not reach a toy.
-- Wait for the state to show that a change happened before saying it did (as
-  `dgctl.py` does).
-
-**Useful before the real server exists:** a small stand-in server that follows this
-document, with pretend toys, so scripts can be written and tried first. It is
-not built.
+- Has one command for each thing in the API.
+- Prints one plain line for what happened, and `--json` prints the reply.
+- Exit codes: 0 done, 1 not done or the state did not change, 2 a bad request,
+  3 could not reach the server, 4 a stop did not reach a toy.
+- Reads the state back before saying a change happened (`connect`, `base`,
+  `play`, `pause`, `mode`, `session start`).
 
 ## Not decided
 
