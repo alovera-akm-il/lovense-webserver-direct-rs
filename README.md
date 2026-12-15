@@ -1,2 +1,2 @@
-# lovesenese-webserver-direct-rs
-A webserver for lovesense toys but controlled direcly over bluetooth bypassing lovesense app
+#  lovense-webserver-direct-rs
+A webserver for  lovense toys but controlled direcly over bluetooth bypassing lovesense app
