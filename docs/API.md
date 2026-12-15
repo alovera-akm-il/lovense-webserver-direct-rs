@@ -1,0 +1,283 @@
+# HTTP API: design and what scripts need
+
+**Status: built** in `src/api.rs` and tested through HTTP (`tests/api.rs`). A
+Python client and a command-line tool are **not** built (see the end). This
+says what the API offers so that scripts, in Python or anything else, can do
+everything the web page does. See [DESIGN.md](DESIGN.md) for the program around it.
+
+## Goals
+
+1. **Everything the page does, a script can do.** The page is just another client
+   of this API. There are no page-only commands.
+2. **Usable with `curl` and with Python's standard library alone.** Plain HTTP and
+   JSON, and a one-way event stream that needs no WebSocket library.
+3. **A script cannot get around the safety rules.** Every limit is enforced by the
+   server, whoever is asking.
+4. **Honest answers.** A reply says what was actually done, not only that the
+   request was understood.
+5. **Stable.** Scripts written today should keep working.
+
+(The DG-LAB console's `dgctl.py` talks to the page's WebSocket and has to carry
+its own WebSocket client. Plain HTTP avoids that.)
+
+## Conventions
+
+| | |
+|---|---|
+| Base URL | `http://127.0.0.1:4100/api/v1` (the port is in `preferences.json`) |
+| Format | JSON, UTF-8, in and out. Imports send the file as the body |
+| Times | Seconds, as whole numbers. Session and item lengths up to 28800 (8 hours) |
+| Levels | Whole numbers, 0 to 20, as the toy counts them |
+| Names | Saved things are named by **slug**, which never changes, even if the name does |
+| Toys | Identified by a stable `id` (a slug), not by Bluetooth address |
+| Unknown fields | Ignored when sent; new fields may appear in replies |
+| Content type | A JSON body is read whatever its `Content-Type` is, so `curl -d '{...}'` works without `-H` |
+| Trailing slash | Not accepted: `/api/v1/state`, not `/api/v1/state/` |
+| Version | In the path (`/api/v1`). Within a version, changes only add |
+| Auth | None by default, like the DG-LAB console. If `token` is set in `preferences.json`, send `Authorization: Bearer <token>` |
+
+**Who can reach it** is set by `bind` in `preferences.json`, as for the page. With
+`wifi` in `bind`, anyone on the network can drive the toys.
+
+## Safety rules the server enforces
+
+- **Levels are clamped** to the toy's `maxLevel`, and to the machine's change
+  limit. A reply gives the level actually applied, with `"clamped": true` when it
+  differs from what was asked.
+- **Stop always works** as far as it can. It never fails because something else
+  is busy, and it tells you, toy by toy, whether it **reached** the toy.
+- **A lost link is an error, not a silent success.** The toy is shown as `lost` with `mayBeRunning: true`, its playlist is paused, and it is reconnected and stopped, never resumed, when it comes back. Commands for a toy that is
+  not connected are refused with `link_lost`.
+- **Nothing starts by itself.** Loading a playlist, a session or a pattern, and a
+  toy reconnecting, never start output. Only `start`, `play` and `run` do.
+- **Reconnecting a toy sends it a stop first.**
+- **Uploads never enable the machine** for a pattern. Setting `toys` explicitly
+  on a saved pattern can.
+- A script that exits does not stop the toys by itself. Scripts should send a stop
+  when they finish (see [What a script needs](#what-a-script-needs)).
+
+## Reading state
+
+| Request | Returns |
+|---|---|
+| `GET /` | `{ "apiVersion": 1, "program": "...", "version": "..." }` |
+| `GET /health` | `{ "ok": true }`. Cheap, for scripts and service checks |
+| `GET /state` | Everything: toys, session, links, limits |
+| `GET /toys`, `GET /toys/{id}` | One entry per toy (below) |
+| `GET /events` | Live stream (below) |
+
+A toy:
+
+```json
+{
+  "id": "edger", "name": "Edger", "model": "edge",
+  "motors": ["Top motor", "Second motor"],
+  "link": "connected",
+  "battery": 79, "rssi": -67,
+  "maxLevel": 20,
+  "base": [10, 10],
+  "output": [4, 3],
+  "activity": "playlist",
+  "playlist": { "status": "playing", "mode": "loop", "index": 0, "pos": 2.5,
+                "items": [{ "pat": "alternate", "dur": 30, "level": 0 }] },
+  "lastReply": "OK;"
+}
+```
+
+- `link` is `connected`, `lost` or `disconnected`.
+- `activity` is `idle`, `playlist` or `run`.
+- `output` is what the toy is being sent now, per motor.
+- `lastReply` is the toy's last answer, so a script can tell a command arrived.
+
+## Live events
+
+`GET /events` is a Server-Sent Events stream: ordinary HTTP that stays open. `curl -N`
+and Python's `urllib` can read it. Each message has a name and a JSON body:
+
+| Event | When | Body |
+|---|---|---|
+| `state` | On connecting, and whenever anything other than the clocks changes | The same as `GET /state` |
+| `tick` | Four times a second | Session clock, and for each toy `output`, `pos`, `index` |
+| `notice` | Something worth telling | `{ "level": "warn", "toy": "edger", "code": "link_lost", "message": "..." }` |
+
+A comment line (`: ping`) arrives every 15 seconds, so a quiet stream is not a
+dead one. After a dropped connection, reconnect and the first message is the whole
+state again.
+
+## Controlling toys
+
+| Request | Does |
+|---|---|
+| `POST /toys/{id}/run` `{"levels": [8, 5], "secs": 30}` | Runs the toy at **absolute** levels for `secs`, then stops it. One number applies to every motor. Takes the toy over from its playlist for that time |
+| `PUT /toys/{id}/base` `{"levels": [8, 5]}` | Sets base levels, which playlists add their offsets to |
+| `POST /toys/{id}/stop` | Stops this toy: ends a run, stops its playlist, sets base levels to 0 |
+| `POST /stop` | Does that to every toy |
+| `PATCH /toys/{id}` `{"name": "...", "maxLevel": 12}` | Renames, or lowers or raises the limit |
+
+Reply to `run` and `base`:
+
+```json
+{ "toy": "edger", "applied": [8, 5], "clamped": false, "secs": 30 }
+```
+
+Reply to a stop (every toy listed, even those it could not reach):
+
+```json
+{ "stopped": [
+  { "toy": "edger", "reached": true },
+  { "toy": "hush",  "reached": false }
+] }
+```
+
+`reached: false` means the toy was not connected, so **the stop did not arrive**
+and the toy may still be running. A script should treat that as needing a person.
+
+### Finding and connecting toys
+
+| Request | Does |
+|---|---|
+| `POST /toys/scan` `{"secs": 10}` | Looks for toys; `GET /toys/scan` lists what was found |
+| `POST /toys` `{"address": "...", "name": "..."}` | Adds a found toy |
+| `POST /toys/{id}/connect`, `.../disconnect` | Connects (and waits for the result) or disconnects. A connect tries up to three times, a second apart, because the first attempt often fails on BlueZ and the next works; if all fail it answers `connect_failed` (502, with `retrying: true` while the toy keeps trying in the background). A toy that is connected or reconnects is **told to stop first** |
+| `DELETE /toys/{id}` | Forgets a toy (refused while it is connected) |
+
+## Playlists
+
+| Request | Does |
+|---|---|
+| `GET /toys/{id}/playlist` | The playlist and where it is |
+| `PUT /toys/{id}/playlist` `{"mode": "loop", "items": [...]}` | **Replaces** the whole list. Never starts it |
+| `POST /toys/{id}/playlist/items` | Adds an item at the end |
+| `PATCH` / `DELETE /toys/{id}/playlist/items/{index}` | Changes or removes one item |
+| `POST /toys/{id}/playlist/play`, `pause`, `next`, `prev` | Transport |
+| `POST /toys/{id}/playlist/jump` `{"index": 2}` | Plays that item |
+| `POST /toys/{id}/playlist/move` `{"from": 3, "to": 0}` | Moves an item. What is playing keeps playing |
+| `PUT /toys/{id}/playlist/mode` `{"mode": "shuffle"}` | `once`, `loop` or `shuffle` |
+
+An item is `{ "pat": "<slug>", "dur": 30, "level": 0 }` (`dur` in seconds, `level` added to the base). A pattern that the
+toy's type does not support is refused with `unsupported_pattern`.
+
+## Session
+
+| Request | Does |
+|---|---|
+| `GET /session` | Status, length, elapsed, name |
+| `PUT /session` `{"length": 7200}` | Length in seconds; 0 means until stopped; up to 28800 |
+| `POST /session/start`, `pause`, `stop` | Runs every connected toy's playlist together |
+
+`stop` is the same as `POST /stop`. Starting needs at least one connected toy with something in its playlist (`empty` otherwise); toys that are not connected are left out.
+
+## Library
+
+Kinds: `waveforms`, `patterns`, `playlists`, `sessions`. They are the folders under
+`library/` and `sessions/` in the config directory ([DESIGN.md](DESIGN.md)).
+
+| Request | Does |
+|---|---|
+| `GET /library/{kind}` | `{ "items": [{ "name": "...", "slug": "..." }] }` |
+| `GET /library/{kind}/{slug}` | The saved file, as JSON |
+| `PUT /library/{kind}/{slug}` | Creates or replaces, with the file's JSON as the body |
+| `DELETE /library/{kind}/{slug}` | Deletes. Refused with `in_use` if something refers to it |
+| `POST /library/{waveforms\|patterns}/import?format=csv&name=Swell` | Reads an uploaded file (the body) in `csv`, `funscript`, `json` or `txt`, and saves it |
+| `POST /library/playlists/{slug}/load?toy={id}` | Puts a saved playlist on a toy. Starts nothing |
+| `POST /library/sessions/{slug}/load` | Replaces every toy's playlist and sets base levels. Starts nothing |
+| `POST /toys/{id}/playlist/save` `{"name": "..."}` | Saves a toy's current playlist |
+| `POST /session/save` `{"name": "..."}` | Saves the session |
+
+- File formats are those in [DESIGN.md](DESIGN.md), and the same checks apply: at
+  most 1 MB and 30 minutes, values clamped.
+- `import` refuses a name that already exists (`conflict`) unless `&replace=1`.
+- Loading a session that uses a toy that is not connected is refused
+  (`toy_missing`, naming it), and loads nothing.
+
+## Settings
+
+| Request | Does |
+|---|---|
+| `GET /settings`, `PATCH /settings` | Preferences and safety settings (`stopOnStart`, `keepAwake`). Changes are saved |
+| `GET /paths` | Where files are kept |
+
+Command-line flags are not settable here, and never saved, as for the page.
+
+## Errors
+
+Every error has the same shape and a matching HTTP status:
+
+```json
+{ "error": { "code": "link_lost", "message": "Edger is not connected", "toy": "edger" } }
+```
+
+`code` is the stable part, for scripts to test. `message` is for people and may be
+reworded. Extra fields give detail.
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 400 | `bad_request` | Not valid JSON, or the wrong kind of body |
+| 401 | `unauthorized` | A token is set and was not sent or was wrong |
+| 404 | `not_found` | No such toy, pattern, file or route |
+| 405 | `method_not_allowed` | |
+| 409 | `link_lost` | The toy is not connected |
+| 502 | `connect_failed` | A connection could not be made (`message` says why) |
+| 502 | `link_error` | The Bluetooth adapter could not be used (scanning) |
+| 409 | `conflict` | The name already exists |
+| 409 | `in_use` | Something still refers to it |
+| 409 | `toy_missing` | A session needs a toy that is not connected |
+| 409 | `empty` | Nothing to play |
+| 413 | `too_large` | Over 1 MB |
+| 422 | `invalid` | A value is out of range or the wrong type |
+| 422 | `invalid_file` | An upload could not be read |
+| 422 | `unsupported_format` | An upload format that is not read |
+| 422 | `unsupported_pattern` | The pattern does not work on this toy type |
+| 500 | `internal` | A fault in the program; it is logged |
+
+## What a script needs
+
+These are the requirements for the Python client, and any other, that comes later.
+None of it is built.
+
+**The API must provide**
+
+- Every action in the page, as an HTTP request.
+- A full state snapshot, so a script can check what is true rather than guess.
+- The live event stream, so a script can wait for something without polling.
+- Errors that can be told apart by `code`.
+- Answers that include what was applied and whether a stop reached the toy.
+
+**A Python client should**
+
+- Need only Python 3.8 or newer and no installed packages.
+- Take the address and token from arguments or from `LOVENSE_URL` and
+  `LOVENSE_TOKEN`.
+- Turn an error reply into an exception that carries `code`, `message` and the
+  extra fields, and turn an unreachable server into a different exception.
+- Offer **a "safely" block that sends a stop when it ends**, however it ends: a
+  finished script, an error, or Ctrl-C. It should print a warning when a stop did
+  not reach a toy.
+- Offer waiting: until a toy stops running, or until the state matches a test,
+  using the event stream.
+- Read the event stream and give each event as a name and a parsed body.
+- Upload a file for import, and not read the whole library to find one item.
+- Follow the same safety rules: never start from a load, and never retry a
+  command that might have worked without checking the state first.
+
+**A command-line tool, later, should also**
+
+- Cover everything in the API, with one command each.
+- Print one plain line for what happened, and a `--json` option for scripts.
+- Use exit codes: 0 done, 1 not done or the state did not change, 2 a bad
+  request, 3 could not reach the server, 4 a stop did not reach a toy.
+- Wait for the state to show that a change happened before saying it did (as
+  `dgctl.py` does).
+
+**Useful before the real server exists:** a small stand-in server that follows this
+document, with pretend toys, so scripts can be written and tried first. It is
+not built.
+
+## Not decided
+
+- Whether one request may carry several commands, so a script can change two toys
+  at the same moment.
+- Whether `run` should also take a pattern, to play one pattern once without a
+  playlist.
+- A limit on requests per second.
+- Whether the event stream should also be offered as a WebSocket.
