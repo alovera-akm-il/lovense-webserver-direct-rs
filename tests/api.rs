@@ -342,3 +342,79 @@ async fn connect_reports_failure_after_a_few_tries_and_the_toy_keeps_trying() {
     h.ok(Method::POST, "/toys/hush2-17/disconnect", None).await;
     assert_eq!(h.get("/toys/hush2-17").await["link"], "disconnected");
 }
+
+#[tokio::test]
+async fn saved_toys_come_back_by_themselves_when_they_are_online() {
+    let h1 = H::new("saved").await;
+    // the Hush is saved, but told not to reconnect by itself
+    let t = h1.ok(Method::PATCH, "/toys/hush2-17", Some(json!({"autoConnect": false}))).await;
+    assert_eq!(t["autoConnect"], false);
+    assert_eq!(h1.get("/toys/edger").await["autoConnect"], true, "a toy is saved to reconnect unless told otherwise");
+    let prefs: Value = serde_json::from_str(&std::fs::read_to_string(h1.root.join("preferences.json")).unwrap()).unwrap();
+    let saved: Vec<Value> = prefs["toys"].as_array().unwrap().iter().map(|t| t["autoConnect"].clone()).collect();
+    assert_eq!(saved, [json!(true), json!(false)]);
+
+    // next time: a new program on the same folder, with the Edge not switched on yet
+    let (link, sim) = SimLink::demo();
+    sim.drop_link(EDGE);
+    let app = App::new(Arc::new(link), Store::open(ConfigDir::open(h1.root.clone()).unwrap()));
+    app.set_reconnect_wait(Duration::from_millis(300));
+    app.run();
+    let h2 = H { router: api::router(app.clone()), app: app.clone(), sim: sim.clone(), root: std::path::PathBuf::from("/nonexistent/never-deleted") };
+    let names: Vec<String> = h2.get("/toys").await["toys"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+    assert_eq!(names, ["Edger", "Hush2_17"], "both toys are still known");
+    assert_eq!(h2.get("/toys/edger").await["maxLevel"], 20);
+
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_ne!(h2.get("/toys/edger").await["link"], "connected", "it is not on yet");
+    assert_eq!(h2.get("/toys/hush2-17").await["link"], "disconnected", "autoConnect is off for it");
+    assert!(sim.log(HUSH).is_empty(), "nothing was sent to a toy that is not set to reconnect");
+
+    // it is switched on: found, connected and stopped without anyone asking
+    sim.bring_back(EDGE);
+    let a = app.clone();
+    h2.until("the Edge to connect by itself", 8, || a.toy_json("edger").map(|t| t["link"] == "connected").unwrap_or(false)).await;
+    let s2 = sim.clone();
+    h2.until("and be told to stop", 3, || s2.log(EDGE).iter().any(|c| c == "Vibrate:0;")).await;
+    assert_eq!(sim.levels(EDGE), [0, 0]);
+    assert_eq!(h2.get("/toys/hush2-17").await["link"], "disconnected");
+}
+
+#[tokio::test]
+async fn auto_connect_can_be_changed_and_only_a_change_acts() {
+    let h = H::new("auto").await;
+    h.ok(Method::PATCH, "/toys/edger", Some(json!({"autoConnect": false}))).await;
+    assert_eq!(h.get("/toys/edger").await["autoConnect"], false);
+    // saying the same again does nothing
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    h.ok(Method::PATCH, "/toys/edger", Some(json!({"autoConnect": false}))).await;
+    assert_eq!(h.get("/toys/edger").await["link"], "disconnected");
+    // switching it on starts looking for the toy now
+    h.ok(Method::PATCH, "/toys/edger", Some(json!({"autoConnect": true}))).await;
+    let app = h.app.clone();
+    h.until("the toy to connect after auto-connect was switched on", 5, || app.toy_json("edger").map(|t| t["link"] == "connected").unwrap_or(false)).await;
+    // a toy that was disconnected on purpose stays disconnected when the same setting is sent again
+    h.ok(Method::POST, "/toys/edger/disconnect", None).await;
+    h.ok(Method::PATCH, "/toys/edger", Some(json!({"autoConnect": true}))).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(h.get("/toys/edger").await["link"], "disconnected");
+    // the setting is checked
+    h.fails(Method::PATCH, "/toys/edger", Some(json!({"autoConnect": "yes"})), StatusCode::BAD_REQUEST, "bad_request").await;
+    // it does not disturb a toy that is connected
+    h.ok(Method::POST, "/toys/edger/connect", None).await;
+    h.ok(Method::PATCH, "/toys/edger", Some(json!({"autoConnect": false}))).await;
+    assert_eq!(h.get("/toys/edger").await["link"], "connected");
+}
+
+#[tokio::test]
+async fn a_lost_link_is_retried_even_when_auto_connect_is_off() {
+    let h = H::new("lostauto").await;
+    h.ok(Method::PATCH, "/toys/edger", Some(json!({"autoConnect": false}))).await;
+    h.ok(Method::POST, "/toys/edger/connect", None).await;
+    h.sim.drop_link(EDGE);
+    let app = h.app.clone();
+    h.until("the link to be seen as lost", 4, || app.toy_json("edger").map(|t| t["link"] == "lost").unwrap_or(false)).await;
+    assert_eq!(h.get("/toys/edger").await["mayBeRunning"], true);
+    h.sim.bring_back(EDGE);
+    h.until("the toy to be reached again and stopped", 8, || app.toy_json("edger").map(|t| t["link"] == "connected" && t["mayBeRunning"] == false).unwrap_or(false)).await;
+}

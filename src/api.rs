@@ -188,9 +188,10 @@ async fn add_toy(State(app): S, J(b): J<AddToy>) -> R {
 struct PatchToy {
     name: Option<String>,
     max_level: Option<u8>,
+    auto_connect: Option<bool>,
 }
 async fn patch_toy(State(app): S, Path(id): Path<String>, J(b): J<PatchToy>) -> R {
-    Ok(Json(app.patch_toy(&id, b.name, b.max_level)?))
+    Ok(Json(app.patch_toy(&id, b.name, b.max_level, b.auto_connect)?))
 }
 async fn forget_toy(State(app): S, Path(id): Path<String>) -> R {
     Ok(Json(app.forget_toy(&id)?))

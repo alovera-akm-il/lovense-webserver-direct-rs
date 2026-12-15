@@ -14,7 +14,7 @@ use tokio::{
     task::JoinHandle,
     time::{interval, sleep, timeout},
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     awake::Awake,
@@ -309,7 +309,7 @@ impl App {
         self.toy_json(&conf.id)
     }
 
-    pub fn patch_toy(&self, id: &str, name: Option<String>, max_level: Option<u8>) -> Result<Value, ApiError> {
+    pub fn patch_toy(&self, id: &str, name: Option<String>, max_level: Option<u8>, auto_connect: Option<bool>) -> Result<Value, ApiError> {
         if let Some(n) = &name
             && (n.trim().is_empty() || n.chars().count() > 40 || n.chars().any(char::is_control)) {
                 return Err(ApiError::invalid("a toy's name is 1 to 40 characters"));
@@ -317,19 +317,31 @@ impl App {
         if max_level.is_some_and(|m| m > LEVEL_MAX) {
             return Err(ApiError::invalid("maxLevel is 0 to 20"));
         }
+        let was_auto = lock(&self.core).toy(id)?.auto_connect;
         lock(&self.core).rename_toy(id, name.map(|n| n.trim().to_string()), max_level)?;
+        if let Some(on) = auto_connect {
+            lock(&self.core).set_auto_connect(id, on)?;
+        }
         let t = {
             let c = lock(&self.core);
             let t = c.toy(id)?;
-            (t.name.clone(), t.max_level)
+            (t.name.clone(), t.max_level, t.auto_connect, t.link)
         };
         let mut s = lock(&self.store);
         if let Some(x) = s.prefs.toys.iter_mut().find(|x| x.id == id) {
             x.name = t.0;
             x.max_level = t.1;
+            x.auto_connect = t.2;
         }
         s.save_prefs().map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
         drop(s);
+        // only when the setting changes: switched on, start looking for the toy now; switched off, stop looking, but never drop
+        // a toy that is connected or whose link was lost
+        match (auto_connect, was_auto, t.3) {
+            (Some(true), false, LinkState::Disconnected) => self.set_want(id, true),
+            (Some(false), true, LinkState::Disconnected | LinkState::Connecting) => self.set_want(id, false),
+            _ => {}
+        }
         self.toy_json(id)
     }
 
@@ -725,19 +737,25 @@ async fn toy_task(app: Arc<App>, id: String, mut want: watch::Receiver<bool>, mu
         let mut c = match attempt {
             Ok(c) => c,
             Err(e) => {
-                warn!("{name}: {e}");
                 let n = {
                     let mut errs = lock(&app.errors);
                     let n = errs.get(&id).map(|x| x.1).unwrap_or(0) + 1;
-                    errs.insert(id.clone(), (e, n));
+                    errs.insert(id.clone(), (e.clone(), n));
                     n
                 };
+                // a toy that is off is not news every few seconds: say so once, and again now and then
+                if n == 1 || n % 20 == 0 {
+                    warn!("{name}: {e}{}", if auto { " (will keep looking for it)" } else { "" });
+                } else {
+                    debug!("{name}: {e}");
+                }
                 if was != LinkState::Lost {
                     app.link_state(&id, LinkState::Disconnected);
                 }
-                if auto {
-                    // quick retries at first, then at the normal pace
-                    let wait = if n < QUICK_TRIES { app.reconnect_wait().min(Duration::from_secs(1)) } else { app.reconnect_wait() };
+                // a lost link is always retried, whatever the setting: the toy may still be running
+                if auto || was == LinkState::Lost {
+                    // quick retries at first, then slower the longer it stays away (5, 10, then every 15 seconds)
+                    let wait = if n < QUICK_TRIES { app.reconnect_wait().min(Duration::from_secs(1)) } else { app.reconnect_wait() * (n - QUICK_TRIES + 1).min(3) };
                     tokio::select! { _ = sleep(wait) => {}, r = want.changed() => { if r.is_err() { return } } }
                 } else {
                     app.set_want(&id, false);
@@ -814,7 +832,8 @@ async fn toy_task(app: Arc<App>, id: String, mut want: watch::Receiver<bool>, mu
         if lost {
             app.link_state(&id, LinkState::Lost);
             c.conn.disconnect().await;
-            if auto && *want.borrow() {
+            // a lost link is retried whatever the setting (the toy may still be running), until someone disconnects it
+            if *want.borrow() {
                 tokio::select! { _ = sleep(app.reconnect_wait()) => {}, r = want.changed() => { if r.is_err() { return } } }
             } else {
                 app.set_want(&id, false);
