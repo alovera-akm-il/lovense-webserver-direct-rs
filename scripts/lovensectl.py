@@ -336,12 +336,15 @@ class Client:
     def forget(self, toy_id):
         return self.request("DELETE", "/toys/%s" % self._seg(toy_id))
 
-    def patch_toy(self, toy_id, name=None, max_level=None):
+    def patch_toy(self, toy_id, name=None, max_level=None, auto_connect=None):
+        """Renames a toy, changes its highest level, or sets whether it is connected by itself whenever it is found."""
         body = {}
         if name is not None:
             body["name"] = name
         if max_level is not None:
             body["maxLevel"] = max_level
+        if auto_connect is not None:
+            body["autoConnect"] = bool(auto_connect)
         return self.request("PATCH", "/toys/%s" % self._seg(toy_id), body=body)
 
     # ---- levels
@@ -628,8 +631,9 @@ def toy_summary(t):
         if cur and pl.get("status") in ("playing", "paused"):
             where += ", on %d: %s %s of %s" % (i + 1, cur["pat"], fmt_time(pl.get("pos")), fmt_time(cur["dur"]))
     out = t.get("output")
-    return "%s\n    %s  base %s  sending %s%s" % (
-        head, act, ",".join(map(str, t.get("base", []))) or "-", ",".join(map(str, out)) if out else "-", where)
+    return "%s\n    %s  base %s  sending %s%s%s" % (
+        head, act, ",".join(map(str, t.get("base", []))) or "-", ",".join(map(str, out)) if out else "-", where,
+        "" if t.get("autoConnect", True) else "  (not connected by itself)")
 
 
 def warning_text(w):
@@ -767,7 +771,7 @@ def cmd_add(c):
         raise Usage("give the toy a name: add ADDRESS NAME (it was not in the last scan)")
     t = c.api.add_toy(a.address, name, a.model)
     c.out.data(t)
-    c.out.line("added %s as '%s' (%s). Now: connect %s" % (a.address, t["name"], t["id"], t["id"]))
+    c.out.line("added %s as '%s' (%s) and saved it: it is connected by itself whenever it is on, next time too. Now: connect %s" % (a.address, t["name"], t["id"], t["id"]))
 
 
 def cmd_connect(c):
@@ -802,6 +806,20 @@ def cmd_rename(c):
     t = c.api.patch_toy(tid, name=c.args.name)
     c.out.data(t)
     c.out.line("%s is now called '%s'" % (tid, t["name"]))
+
+
+def cmd_auto(c):
+    tid = c.toy(c.args.toy)
+    if c.args.state is None:
+        t = c.api.toy(tid)
+        c.out.data(t)
+        c.out.line("%s is %s" % (t["name"], "connected by itself whenever it is found" if t.get("autoConnect") else "only connected when you ask"))
+        return
+    on = c.args.state == "on"
+    t = c.api.patch_toy(tid, auto_connect=on)
+    c.confirm(tid, lambda x: x.get("autoConnect") == on, "the setting")
+    c.out.data(t)
+    c.out.line("%s %s" % (t["name"], "will be connected by itself whenever it is on and in range (and at start)" if on else "will only be connected when you ask. A link that is lost is still retried"))
 
 
 def cmd_max(c):
@@ -1215,6 +1233,7 @@ def build_parser():
     cmd("disconnect", cmd_disconnect, "disconnect a toy", toy)
     cmd("forget", cmd_forget, "forget a toy (it must be disconnected)", toy)
     cmd("rename", cmd_rename, "rename a toy", toy, A("name"))
+    cmd("auto", cmd_auto, "whether a saved toy is connected by itself whenever it is found (on or off; no value shows it)", toy, A("state", nargs="?", choices=["on", "off"]))
     cmd("max", cmd_max, "set the highest level a toy will ever be sent", toy, A("level", type=int))
 
     cmd("base", cmd_base, "set base levels (one number for every motor, or one for each: 5 or 5,3)", toy, A("levels", nargs="+"))
@@ -1300,7 +1319,12 @@ def explain(e):
 
 
 def main(argv=None):
-    args = build_parser().parse_args(argv)
+    try:
+        args = build_parser().parse_args(argv)
+    except SystemExit as e:             # argparse has already said what is wrong; --help (status 0) goes through as it is
+        if e.code in (0, None):
+            raise
+        return EXIT_USAGE
     try:
         args.func(Cli(args))
     except LovenseError as e:

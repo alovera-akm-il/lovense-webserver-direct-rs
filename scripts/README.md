@@ -138,11 +138,12 @@ Options for every command, before or after it:
 |---|---|
 | `scan [SECS]` | Looks for toys (default 8 seconds) and lists them |
 | `found` | Lists what the last scan found |
-| `add ADDRESS [NAME] [--model edge\|hush\|machine]` | Adds a found toy. The name defaults to the one it advertises; the model is worked out from what it offers |
+| `add ADDRESS [NAME] [--model edge\|hush\|machine]` | Adds a found toy, and **saves** it: next time the server starts, or the toy is switched on, it is found and connected by itself (see `auto`). The name defaults to the one it advertises; the model is worked out from what it offers |
 | `connect TOY` | Connects, and waits for the result (up to three tries, about ten seconds). The toy is stopped on connecting |
 | `disconnect TOY` | Disconnects. Refused for a toy that is running, unless `--yes` |
 | `forget TOY` | Removes a toy from the list (it must be disconnected) |
 | `rename TOY NAME` | Renames it |
+| `auto TOY [on\|off]` | Whether a saved toy is connected by itself whenever it is found (at start, and when it is switched on later). With no value, shows the setting. On by default |
 | `max TOY LEVEL` | The highest level that toy will ever be sent |
 
 ### Levels
@@ -305,7 +306,7 @@ Each method returns the server's reply as parsed JSON. `toy_id` is the id
 | Group | Methods |
 |---|---|
 | Reading | `info()`, `health()`, `state()`, `toys()`, `toy(id)`, `find_toy(ref)` |
-| Finding toys | `scan(secs)`, `scan_results()`, `add_toy(address, name, model=None)`, `connect(id)`, `disconnect(id)`, `forget(id)`, `patch_toy(id, name=, max_level=)` |
+| Finding toys | `scan(secs)`, `scan_results()`, `add_toy(address, name, model=None)`, `connect(id)`, `disconnect(id)`, `forget(id)`, `patch_toy(id, name=, max_level=, auto_connect=)` |
 | Levels | `base(id, levels)`, `run(id, levels, secs)`, `stop(id)`, `stop_all()` |
 | Playlists | `playlist(id)`, `set_playlist(id, items, mode)`, `set_mode(id, mode)`, `add_item(id, pat, dur, level)`, `patch_item(id, index, dur=, level=)`, `delete_item(id, index)`, `move_item(id, from, to)`, `play(id)`, `pause(id)`, `next(id)`, `prev(id)`, `jump(id, index)`, `save_playlist(id, name, replace)` |
 | Session | `session()`, `set_length(secs)`, `start_session()`, `pause_session()`, `stop_session()`, `save_session(name, replace)` |
@@ -392,7 +393,7 @@ Error messages go to standard error; results go to standard output.
 python3 scripts/test_lovensectl.py
 ```
 
-73 tests: parsing, errors and exit codes, address and token rules, and the whole
+75 tests: parsing, errors and exit codes, address and token rules, and the whole
 client and command line against the real server with **simulated toys**
 (`--sim`), on a free port and in a temporary settings folder. The server tests
 use `target/release/lovense-webserver-direct`, else `target/debug/...`, else

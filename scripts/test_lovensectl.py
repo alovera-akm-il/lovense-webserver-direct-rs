@@ -315,6 +315,15 @@ class Library_(WithServer):
             self.api.play("hush2-17")
         self.assertEqual(cm.exception.code, "empty")
 
+    def test_auto_connect_is_saved_per_toy(self):
+        self.assertTrue(self.api.toy("edger")["autoConnect"])
+        self.assertFalse(self.api.patch_toy("edger", auto_connect=False)["autoConnect"])
+        self.assertFalse(self.api.toys()[0]["autoConnect"])
+        self.assertEqual(self.api.toy("edger")["link"], "connected")              # a connected toy is left alone
+        self.assertTrue(self.api.patch_toy("edger", auto_connect=True)["autoConnect"])
+        with self.assertRaises(L.ApiError):
+            self.api.request("PATCH", "/toys/edger", body={"autoConnect": "yes"})
+
     def test_playlist_editing_and_transport(self):
         a = self.api
         a.set_playlist("edger", [{"pat": "alternate", "dur": 20, "level": 0}, {"pat": "chase", "dur": 15, "level": 2}], "once")
@@ -624,6 +633,18 @@ class CommandLine(WithServer):
         self.assertEqual(code, L.EXIT_USAGE)
         self.assertEqual(self.api.toy("hush2-17")["link"], "connected")
         self.api.stop_all()
+
+    def test_auto_command(self):
+        code, out, _ = self.cli("auto", "edger")
+        self.assertIn("connected by itself", out)
+        self.assertEqual(self.cli("auto", "edger", "off")[0], 0)
+        self.assertFalse(self.api.toy("edger")["autoConnect"])
+        code, out, _ = self.cli("status")
+        self.assertIn("not connected by itself", out)
+        self.assertIn("only connected when you ask", self.cli("auto", "edger")[1])
+        self.assertEqual(self.cli("auto", "edger", "on")[0], 0)
+        self.assertTrue(self.api.toy("edger")["autoConnect"])
+        self.assertEqual(self.cli("auto", "edger", "maybe")[0], L.EXIT_USAGE)
 
     def test_rename_and_max(self):
         self.assertEqual(self.cli("rename", "hush", "Buzzer")[0], 0)
