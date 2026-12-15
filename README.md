@@ -19,11 +19,17 @@ cargo run --release -- --sim        # two simulated toys, no hardware
 cargo test                          # unit tests, and the whole program over HTTP with simulated toys
 ```
 
-Then open <http://localhost:4100/>. Everything is saved in
+Then open <http://localhost:4100/>. A toy you add is **saved**: next time, the
+program finds it again by itself whenever it is switched on and in range, connects
+it and tells it to stop (switch that off per toy with `auto TOY off`, or in the
+toy's edit dialog). Everything is saved in
 `~/.config/lovense-webserver-direct/` (see [docs/DESIGN.md](docs/DESIGN.md)).
-**There is no password**: with `wifi` in `bind` (the default), anyone on the
-network can drive the toys. Set a `token` in `preferences.json` or change `bind`
-to `["127.0.0.1"]` if that is not what you want.
+It listens on **every network interface** (`0.0.0.0`, port 4100), so the page is
+also at `http://<this computer's address>:4100/` from other devices; the address is
+printed when it starts. **There is no password**: anyone on the network can drive
+the toys. Set a `token` (`lovensectl.py settings set token SECRET`), or listen only
+on this computer with `--bind loopback` (or `"bind": ["127.0.0.1"]` in
+`preferences.json`), if that is not what you want.
 
 ## Running as a service
 

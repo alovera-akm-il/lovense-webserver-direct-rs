@@ -37,8 +37,10 @@ its own WebSocket client. Plain HTTP avoids that.)
 | Version | In the path (`/api/v1`). Within a version, changes only add |
 | Auth | None by default, like the DG-LAB console. If `token` is set in `preferences.json`, send `Authorization: Bearer <token>` |
 
-**Who can reach it** is set by `bind` in `preferences.json`, as for the page. With
-`wifi` in `bind`, anyone on the network can drive the toys.
+**Who can reach it** is set by `bind` in `preferences.json`, as for the page. The
+default is `["0.0.0.0"]`: every network interface, so anyone on the network can
+drive the toys unless a `token` is set. `["127.0.0.1"]` (or `--bind loopback`)
+limits it to this computer; `"wifi"` is the Wi-Fi interface's address only.
 
 ## Safety rules the server enforces
 
@@ -75,7 +77,7 @@ A toy:
   "motors": ["Top motor", "Second motor"],
   "link": "connected",
   "battery": 79, "rssi": -67,
-  "maxLevel": 20,
+  "maxLevel": 20, "autoConnect": true,
   "base": [10, 10],
   "output": [4, 3],
   "activity": "playlist",
@@ -113,7 +115,7 @@ state again.
 | `PUT /toys/{id}/base` `{"levels": [8, 5]}` | Sets base levels, which playlists add their offsets to |
 | `POST /toys/{id}/stop` | Stops this toy: ends a run, stops its playlist, sets base levels to 0 |
 | `POST /stop` | Does that to every toy |
-| `PATCH /toys/{id}` `{"name": "...", "maxLevel": 12}` | Renames, or lowers or raises the limit |
+| `PATCH /toys/{id}` `{"name": "...", "maxLevel": 12, "autoConnect": false}` | Renames, lowers or raises the limit, or sets whether the toy is connected by itself (see [Saved toys](#saved-toys)). Any of the three |
 
 Reply to `run` and `base`:
 
@@ -141,6 +143,26 @@ and the toy may still be running. A script should treat that as needing a person
 | `POST /toys` `{"address": "...", "name": "..."}` | Adds a found toy |
 | `POST /toys/{id}/connect`, `.../disconnect` | Connects (and waits for the result) or disconnects. A connect tries up to three times, a second apart, because the first attempt often fails on BlueZ and the next works; if all fail it answers `connect_failed` (502, with `retrying: true` while the toy keeps trying in the background). A toy that is connected or reconnects is **told to stop first** |
 | `DELETE /toys/{id}` | Forgets a toy (refused while it is connected) |
+
+#### Saved toys
+
+A toy that has been added is **saved** in `preferences.json` with its name, model,
+limit and Bluetooth address, so it is there next time without scanning again
+(`GET /toys` lists saved toys, connected or not). Each has `autoConnect`, on by default.
+
+- **At start**, with `stopOnStart` on (the default), every saved toy with
+  `autoConnect` on is looked for and connected, and **told to stop first**, so a
+  toy left running by a crash is quietened if it can be reached.
+- **A toy that is off or out of range** is looked for again, quickly at first and
+  then every 5, 10 and 15 seconds (it is logged once, not every time), and is
+  connected, and stopped, as soon as it is found. Nothing starts by itself.
+- **`autoConnect: false`** saves a toy that is only connected when asked
+  (`POST /toys/{id}/connect`). Changing the setting acts only when it changes: switching it
+  **on** for a disconnected toy starts looking for it now; switching it **off**
+  stops looking, and never disconnects a toy that is connected.
+- **A link that was lost is always retried**, whatever `autoConnect` says, until the
+  toy is disconnected on purpose: the toy may still be running.
+- `POST /toys/{id}/disconnect` lasts until the program restarts.
 
 ## Playlists
 

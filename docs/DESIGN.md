@@ -149,7 +149,7 @@ one format to read; it has no comments):
 {
   "version": 1,
   "port": 4100,
-  "bind": ["wifi", "127.0.0.1"],
+  "bind": ["0.0.0.0"],
   "token": null,
   "ui": { "theme": "system", "libDur": 30 },
   "toys": [{ "id": "edger", "name": "Edger", "model": "edge", "maxLevel": 20,
@@ -200,9 +200,17 @@ them. For phase 1:
   It is given 15 seconds to stop, because a stop on shutdown tells every toy to
   stop first (up to 6 seconds).
 - **Stop on startup (`stopOnStart`, default on):** after starting, the program
-  finds each toy in `preferences.json` that is advertising, connects, sends
-  `Vibrate:0;` and logs it. A toy that is out of range, off, or connected to
-  something else cannot be reached, and the log says so.
+  looks for each saved toy in `preferences.json` that has `autoConnect` on,
+  connects it, sends `Vibrate:0;` and logs it. This is also how a saved toy is
+  "used next time": there is nothing to pair or scan again. A toy that is off,
+  out of range, or connected to something else cannot be reached, and the log
+  says so once. It is then looked for again, quickly at first and then every 5,
+  10 and 15 seconds, and connected (and stopped) as soon as it appears.
+- **Saved toys (`autoConnect`, default on for each toy):** a toy with it off is
+  saved but only connected when asked. A lost link is always retried, whatever
+  the setting, because the toy may still be running. Lovense toys are not paired
+  with the computer (no bonding); the address in `preferences.json` is the whole of
+  what is remembered.
 - **Stop on shutdown:** on SIGINT or SIGTERM, every connected toy is sent
   `Vibrate:0;` before the program exits. The DG-LAB console cannot do this for
   its box; here it can, because the program owns the link.
@@ -227,8 +235,9 @@ warn when a toy's charge looks too low for the time left.
 - **On reconnect:** send `Vibrate:0;` first. Resume only when the person asks.
 - Stop all toys on shutdown (SIGINT and SIGTERM).
 - A command counts as delivered only when the toy replies (`OK;` or an echo).
-- There is no password, as in the DG-LAB console: with `wifi` in `bind`, anyone
-  on the network can drive the toys.
+- There is no password, as in the DG-LAB console: the default `bind` is `0.0.0.0`
+  (every network interface), so anyone on the network can drive the toys unless a
+  `token` is set or `bind` is `["127.0.0.1"]`.
 
 ## Program layout
 
@@ -288,10 +297,15 @@ own playlist in one session.
 
 The Python client and command line (`scripts/lovensectl.py`, documented in
 `scripts/README.md`) are built, and tested against the real server with simulated
-toys (73 tests); they have not been run against real toys. The systemd user service and its installer (`scripts/service/`) are built and
+toys (75 tests); they have not been run against real toys. The systemd user service and its installer (`scripts/service/`) are built and
 tested against a fake `systemctl`, and the program was run under the user manager
 (scan and a clean stop). Installing it for real, and a toy driven by the service,
 has not been done yet.
+
+Saved toys (`autoConnect`: found and connected again by themselves, at start and
+whenever they are switched on later, with a slower search the longer a toy stays
+away) are tested with simulated toys, including a restart with one toy off and
+then switched on. That has not yet been tried on the real toys.
 
 Not built yet: the ESP32 relay (phase 2), and the items below.
 
