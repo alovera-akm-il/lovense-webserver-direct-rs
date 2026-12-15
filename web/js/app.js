@@ -294,7 +294,7 @@ function cardHtml(t) {
 }
 function renderCards() {
   const toys = S.st.toys;
-  const sig = toys.map(t => [t.id, t.name, t.model, t.link, t.maxLevel, t.mayBeRunning].join('|')).join('#');
+  const sig = toys.map(t => [t.id, t.name, t.model, t.link, t.maxLevel, t.mayBeRunning, t.autoConnect].join('|')).join('#');
   if (sig !== last.cards) {
     last.cards = sig;
     $('#toyCards').innerHTML = toys.length ? toys.map(cardHtml).join('') : '<section class="rail-sec"><p class="fine">No toys yet. Switch one on and press “Look for toys”.</p></section>';
@@ -524,7 +524,8 @@ function editToy(t) {
     <div class="dlg-body">
       <label class="field"><span class="label">Name</span><input type="text" id="en" maxlength="40" value="${esc(t.name)}"></label>
       <label class="field"><span class="label">Highest level it may ever be given (0 to 20)</span><input type="number" id="em" min="0" max="20" value="${t.maxLevel}"></label>
-      <p class="fine">${esc(t.modelLabel)}. Address ${esc(t.address)}.</p>
+      <label class="row"><input type="checkbox" id="ea" ${t.autoConnect ? 'checked' : ''}> <span>Connect it by itself whenever it is switched on and in range, including when this program starts. It is always told to stop first.</span></label>
+      <p class="fine">${esc(t.modelLabel)}. Address ${esc(t.address)}. Saved, so it is remembered next time.</p>
       <button type="button" class="btn" data-act="forget" style="justify-self:start">Forget this toy</button>
     </div><div class="dlg-foot"><button type="button" class="btn" data-r="0">Cancel</button><button class="btn btn-ink" value="ok">Save</button></div></form>`);
   d.onclick = async e => {
@@ -533,7 +534,7 @@ function editToy(t) {
       if (await ask(`Forget ${t.name}? It must be disconnected first.`, 'Forget')) { if (await run(() => api('DELETE', `/toys/${t.id}`), 'Forgotten.')) closeDlg(); } else editToy(t);
     }
   };
-  d.querySelector('form').onsubmit = async () => { await run(() => api('PATCH', `/toys/${t.id}`, { name: $('#en').value, maxLevel: +$('#em').value }), 'Saved.'); };
+  d.querySelector('form').onsubmit = async () => { await run(() => api('PATCH', `/toys/${t.id}`, { name: $('#en').value, maxLevel: +$('#em').value, autoConnect: $('#ea').checked }), 'Saved.'); };
 }
 function closeDlg() { $$('dialog').forEach(d => d.open && d.close()); }
 
@@ -803,7 +804,7 @@ $('#btnSettings').onclick = async () => {
   const [set, paths] = await Promise.all([run(() => api('GET', '/settings')), run(() => api('GET', '/paths'))]); if (!set || set === true) return;
   const d = dialog(`<div class="dlg-head"><h3>Settings</h3><button type="button" class="x" data-r="0" aria-label="Close">✕</button></div><div class="dlg-body">
     <label class="field"><span class="label">Theme</span><select id="sTheme">${['system', 'light', 'dark'].map(v => `<option${set.ui.theme === v ? ' selected' : ''}>${v}</option>`).join('')}</select></label>
-    <label class="row"><input type="checkbox" id="sStop"${set.safety.stopOnStart ? ' checked' : ''}> <span>Stop every toy it can reach when the program starts</span></label>
+    <label class="row"><input type="checkbox" id="sStop"${set.safety.stopOnStart ? ' checked' : ''}> <span>When the program starts, connect the saved toys that are set to connect by themselves, and stop them</span></label>
     <label class="row"><input type="checkbox" id="sAwake"${set.safety.keepAwake ? ' checked' : ''}> <span>Keep the computer awake while a toy is playing</span></label>
     <p class="fine">Listening on port ${set.port} (${set.bind.map(esc).join(', ')}). ${set.token ? 'An access token is set.' : 'There is no password: anyone who can reach this address can drive the toys.'} Port and addresses change in preferences.json and apply at the next start.</p>
     <p class="fine">Saved in ${esc(paths?.config || '')}</p></div>`);
