@@ -54,10 +54,10 @@ check "a dry run shows the unit" 'grep -q "ExecStart=.*lovense-webserver-direct 
 fresh
 out="$(install)"
 check "the program is installed, executable" '[ -x "$H/.local/bin/lovense-webserver-direct" ]'
-check "the wait helper is installed" '[ -x "$H/.local/bin/lovense-webserver-direct-wait-for-wifi" ]'
+check "the Wi-Fi wait is not installed by default (the default listens on every interface)" '[ ! -e "$H/.local/bin/lovense-webserver-direct-wait-for-wifi" ]'
 check "the unit is written" '[ -f "$UNIT" ]'
 check "the unit starts the installed program on the port" 'grep -q "^ExecStart=$H/.local/bin/lovense-webserver-direct --port 47991$" "$UNIT"'
-check "the unit waits for the Wi-Fi first" 'grep -q "^ExecStartPre=$H/.local/bin/lovense-webserver-direct-wait-for-wifi 60$" "$UNIT"'
+check "and the unit does not wait for it" '! grep -q ExecStartPre "$UNIT"'
 check "the unit pins the settings folder" 'grep -q "^Environment=LOVENSE_CONFIG_DIR=$H/.config/lovense-webserver-direct$" "$UNIT"'
 check "the unit restarts on failure, but not forever" 'grep -q "^Restart=on-failure" "$UNIT" && grep -q "^StartLimitBurst=" "$UNIT"'
 check "the unit starts at login" 'grep -q "^WantedBy=default.target" "$UNIT"'
@@ -82,8 +82,8 @@ fresh; install --no-start >/dev/null
 check "--no-start enables but does not start" 'calls | grep -q "^--user enable" && ! calls | grep -q "^--user restart"'
 fresh; install --no-enable >/dev/null
 check "--no-enable starts but does not enable" '! calls | grep -q "^--user enable" && calls | grep -q "^--user restart"'
-fresh; install --no-wait >/dev/null
-check "--no-wait leaves out the wait" '! grep -q ExecStartPre "$UNIT" && [ ! -e "$H/.local/bin/lovense-webserver-direct-wait-for-wifi" ]'
+fresh; install --wait-for-wifi >/dev/null
+check "--wait-for-wifi installs the helper and the unit waits for the Wi-Fi first" '[ -x "$H/.local/bin/lovense-webserver-direct-wait-for-wifi" ] && grep -q "^ExecStartPre=$H/.local/bin/lovense-webserver-direct-wait-for-wifi 60$" "$UNIT"'
 fresh; "$HERE/install.sh" --binary "$H/fake-binary" --prefix "$H/apps" --name toys >/dev/null 2>&1
 check "--prefix and --name are honoured" '[ -x "$H/apps/lovense-webserver-direct" ] && [ -f "$H/.config/systemd/user/toys.service" ] && calls | grep -q "enable toys.service"'
 fresh; install -- --bind 127.0.0.1 --log-dir "my logs" --config-dir 'x/y?a=1&b=$2%' >/dev/null

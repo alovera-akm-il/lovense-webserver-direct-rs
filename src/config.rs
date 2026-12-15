@@ -23,7 +23,7 @@ pub const DEFAULT_PORT: u16 = 4100;
 pub struct Prefs {
     pub version: u32,
     pub port: u16,
-    /// "wifi", "loopback", or an address.
+    /// "all" (or "0.0.0.0": every network interface, the default), "wifi", "loopback", or an address.
     pub bind: Vec<String>,
     /// When set, every API request must send `Authorization: Bearer <token>`.
     pub token: Option<String>,
@@ -114,7 +114,7 @@ impl Default for Prefs {
         Prefs {
             version: 1,
             port: DEFAULT_PORT,
-            bind: vec!["wifi".into(), "127.0.0.1".into()],
+            bind: vec!["0.0.0.0".into()],
             token: None,
             ui: Ui::default(),
             toys: vec![],
@@ -304,6 +304,11 @@ mod tests {
         let n = fs::read_dir(&root).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("preferences.json.corrupt-")).count();
         assert_eq!(n, 1);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn it_listens_on_every_address_unless_told_otherwise() {
+        assert_eq!(Prefs::default().bind, ["0.0.0.0"]);
     }
 
     #[test]

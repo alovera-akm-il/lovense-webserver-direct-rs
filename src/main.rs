@@ -36,7 +36,7 @@ struct Cli {
     /// Port to listen on (default from preferences.json: 4100).
     #[arg(long, env = "PORT")]
     port: Option<u16>,
-    /// Address to listen on; repeat for several. "wifi" means the Wi-Fi interface's address.
+    /// Address to listen on; repeat for several (default 0.0.0.0, every network interface). "wifi" means the Wi-Fi interface's address, "loopback" this computer only.
     #[arg(long)]
     bind: Vec<String>,
     /// Where the log files go (default ~/.logs/lovense-webserver-direct). They rotate and never take more than 500 MB in all.
@@ -58,6 +58,7 @@ fn default_log_dir() -> Option<PathBuf> {
 fn resolve_bind(entry: &str, port: u16, wifi: &Option<net::WifiInfo>) -> Option<SocketAddr> {
     let ip: IpAddr = match entry {
         "wifi" => IpAddr::V4(wifi.as_ref()?.ip),
+        "all" | "any" => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         "loopback" | "localhost" => IpAddr::V4(Ipv4Addr::LOCALHOST),
         other => other.parse().ok()?,
     };
@@ -137,12 +138,20 @@ async fn main() -> Result<()> {
         Some(w) => info!("Wi-Fi interface {} at {}", w.iface, w.ip),
         None => warn!("no Wi-Fi interface found; the page is only reachable from this computer"),
     }
-    let mut listeners = Vec::new();
+    let mut addrs: Vec<SocketAddr> = Vec::new();
     for entry in &prefs.bind {
-        let Some(addr) = resolve_bind(entry, prefs.port, &wifi) else {
-            warn!("cannot listen on {entry:?}: no such address");
-            continue;
-        };
+        match resolve_bind(entry, prefs.port, &wifi) {
+            Some(addr) if !addrs.contains(&addr) => addrs.push(addr),
+            Some(_) => {}
+            None => warn!("cannot listen on {entry:?}: no such address"),
+        }
+    }
+    // a listener on every address already covers the specific ones, and binding both would fail with "address in use"
+    if addrs.iter().any(|a| a.ip() == IpAddr::V4(Ipv4Addr::UNSPECIFIED)) {
+        addrs.retain(|a| !a.is_ipv4() || a.ip().is_unspecified());
+    }
+    let mut listeners = Vec::new();
+    for addr in addrs {
         match TcpListener::bind(addr).await {
             Ok(l) => listeners.push((addr, l)),
             Err(e) => warn!("cannot listen on {addr}: {e}"),
@@ -150,6 +159,8 @@ async fn main() -> Result<()> {
     }
     anyhow::ensure!(!listeners.is_empty(), "could not listen on any address; check --bind and that port {} is free", prefs.port);
 
+    // where the page can be reached from other computers, if anywhere
+    let lan_url = wifi.as_ref().filter(|w| listeners.iter().any(|(a, _)| a.ip().is_unspecified() || a.ip() == IpAddr::V4(w.ip))).map(|w| format!("http://{}:{}/", w.ip, prefs.port));
     let app = App::new(link, store);
     app.run();
     let router = api::router(app.clone());
@@ -167,6 +178,9 @@ async fn main() -> Result<()> {
     println!();
     println!("  Lovense console is running.");
     println!("  Open   http://localhost:{}/", prefs.port);
+    if let Some(url) = &lan_url {
+        println!("  Also   {url}   (anyone on the network can reach it; there is no password unless a token is set)");
+    }
     println!("  Saved  {}", dir.root.display());
     println!("  Logs   {log_note}");
     println!();

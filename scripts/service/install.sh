@@ -15,7 +15,7 @@ BINARY=""
 ENABLE=1
 START=1
 LINGER=0
-WAIT=1
+WAIT=0
 DRY=0
 EXTRA=()
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
@@ -41,7 +41,7 @@ Usage: scripts/service/install.sh [options] [-- program arguments]
   --no-enable      do not start it at login
   --no-start       install and enable it, but do not start it now
   --linger         let it run without you being logged in, and start it at boot (loginctl enable-linger)
-  --no-wait        do not wait for the Wi-Fi to have an address before starting
+  --wait-for-wifi  wait (up to 60 s) for the Wi-Fi to have an address before starting; only needed with --bind wifi
   --dry-run        say what would be done, and do nothing
   -h, --help       this text
 
@@ -70,7 +70,7 @@ while [ $# -gt 0 ]; do
         --no-enable) ENABLE=0; shift ;;
         --no-start) START=0; shift ;;
         --linger) LINGER=1; shift ;;
-        --no-wait) WAIT=0; shift ;;
+        --wait-for-wifi) WAIT=1; shift ;;
         --dry-run) DRY=1; shift ;;
         -h|--help) usage; exit 0 ;;
         --) shift; EXTRA=("$@"); break ;;
