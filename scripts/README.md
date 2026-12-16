@@ -154,6 +154,20 @@ Options for every command, before or after it:
 | `run TOY LEVELS TIME [--wait]` | Runs at exact levels for a time, then the toy stops by itself, and takes the toy over from its playlist meanwhile. With `--wait` the command waits for it to finish, and Ctrl-C or `kill` stops the toy |
 | `stop [TOY...]` | Stops the toys named, or all of them. Prints, per toy, whether the stop reached it. **Exit status 4** if any was not reached |
 
+### Backoff, Defer and Cooldown
+
+Ease toys off for a while without touching their playlists. Without `TOY` they act
+on every connected toy. Pressing one that is already in effect does nothing.
+
+| Command | Does |
+|---|---|
+| `backoff [TOY]` | Off for 60 s, then base until the item ends |
+| `defer [TOY]` | A set amount below (or above) the current level for a while, then 30 s back. Needs `--yes` if "above" would pass level 12 |
+| `cooldown [TOY]` | Down to base for a while, then 30 s back |
+| `end-early [TOY]` | Ends a Backoff (after 10 s), Defer or Cooldown early. Ending a Backoff with base above 12 needs `--yes` |
+| `holds` | What they are set to, and what is held |
+| `holds dir above`, `holds amount 3`, `holds dur 45s`, `holds cool 120` | Changes a setting: amount 0 to 5, dur up to 2 minutes, cool 90, 120 or 180 |
+
 ### Playlists
 
 `playlist SUBCOMMAND TOY ...`. Only `play` starts a playlist. `next`, `prev` and
@@ -308,6 +322,7 @@ Each method returns the server's reply as parsed JSON. `toy_id` is the id
 | Reading | `info()`, `health()`, `state()`, `toys()`, `toy(id)`, `find_toy(ref)` |
 | Finding toys | `scan(secs)`, `scan_results()`, `add_toy(address, name, model=None)`, `connect(id)`, `disconnect(id)`, `forget(id)`, `patch_toy(id, name=, max_level=, auto_connect=)` |
 | Levels | `base(id, levels)`, `run(id, levels, secs)`, `stop(id)`, `stop_all()` |
+| Holds | `press_hold(kind, id=None)`, `end_holds(id=None)`, `hold_settings()`, `set_hold_settings(...)` |
 | Playlists | `playlist(id)`, `set_playlist(id, items, mode)`, `set_mode(id, mode)`, `add_item(id, pat, dur, level)`, `patch_item(id, index, dur=, level=)`, `delete_item(id, index)`, `move_item(id, from, to)`, `play(id)`, `pause(id)`, `next(id)`, `prev(id)`, `jump(id, index)`, `save_playlist(id, name, replace)` |
 | Session | `session()`, `set_length(secs)`, `start_session()`, `pause_session()`, `stop_session()`, `save_session(name, replace)` |
 | Library | `library(kind)`, `get(kind, slug)`, `put(kind, slug, obj)`, `delete(kind, slug)`, `import_file(kind, data, fmt, name, replace)`, `load_playlist(slug, id)`, `load_session(slug)` |

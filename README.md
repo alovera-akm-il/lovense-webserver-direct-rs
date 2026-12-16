@@ -32,6 +32,10 @@ the toys. Set a `token` (`lovensectl.py settings set token SECRET`), or listen o
 on this computer with `--bind loopback` (or `"bind": ["127.0.0.1"]` in
 `preferences.json`), if that is not what you want.
 
+**Backoff, Defer and Cooldown** ease every toy off for a while without touching its
+playlist, from the page or `lovensectl.py`; see
+[docs/API.md](docs/API.md#backoff-defer-and-cooldown).
+
 ## Running as a service
 
 A systemd **user** service keeps it running, starts it at login (or at boot), and

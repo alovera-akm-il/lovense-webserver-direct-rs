@@ -44,6 +44,10 @@ MAX_SESSION_SECS = 28800
 # A command that sets a level above this needs --yes. Stop is always allowed.
 BIG_LEVEL = 12
 
+# Backoff, Defer and Cooldown (src/hold.rs).
+HOLD_NAME = {"backoff": "Backoff", "defer": "Defer", "cooldown": "Cooldown"}
+MAX_DEFER_AMOUNT, MAX_DEFER_SECS, COOLDOWN_SECS = 5, 120, (90, 120, 180)
+
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_NO_SERVER, EXIT_NOT_STOPPED = 0, 1, 2, 3, 4
 
 # Errors the server gives for a request that is wrong rather than a toy or state that is not ready (exit status 2).
@@ -365,6 +369,25 @@ class Client:
         """Stops every toy. Returns {"stopped": [{"toy", "reached"}, ...]} listing every toy, reached or not."""
         return self._post("/stop")
 
+    # ---- Backoff, Defer and Cooldown
+
+    def press_hold(self, kind, toy_id=None):
+        """Presses "backoff", "defer" or "cooldown" on one toy, or on every connected toy. A toy already held by the same
+        or a stronger one is left as it is. Returns {"kind", "held": [ids], "kept": [{"toy", "kind"}]}."""
+        path = "/holds" if toy_id is None else "/toys/%s/holds" % self._seg(toy_id)
+        return self._post(path, {"kind": kind})
+
+    def end_holds(self, toy_id=None):
+        """Ends early what can be ended (a Backoff only after 10 s). Returns {"ended": [ids]}."""
+        return self._post("/holds/end" if toy_id is None else "/toys/%s/holds/end" % self._seg(toy_id))
+
+    def hold_settings(self):
+        return self._get("/holds/settings")
+
+    def set_hold_settings(self, **changes):
+        """dir ("below"/"above"), amount (0-5), dur (Defer, seconds), cool (Cooldown: 90, 120 or 180)."""
+        return self.request("PATCH", "/holds/settings", body=changes)
+
     # ---- playlists
 
     def playlist(self, toy_id):
@@ -631,6 +654,11 @@ def toy_summary(t):
         if cur and pl.get("status") in ("playing", "paused"):
             where += ", on %d: %s %s of %s" % (i + 1, cur["pat"], fmt_time(pl.get("pos")), fmt_time(cur["dur"]))
     out = t.get("output")
+    if t.get("hold"):
+        h = t["hold"]
+        where += "\n    held by %s, %s left%s" % (HOLD_NAME[h["kind"]], fmt_time(h["left"]), " (climbing back)" if h["phase"] == "ramp" else "")
+    elif t.get("atBase") and pl.get("status") != "stopped":
+        where += "\n    staying at base until this item ends"
     return "%s\n    %s  base %s  sending %s%s%s" % (
         head, act, ",".join(map(str, t.get("base", []))) or "-", ",".join(map(str, out)) if out else "-", where,
         "" if t.get("autoConnect", True) else "  (not connected by itself)")
@@ -882,6 +910,82 @@ def cmd_stop(c):
     else:
         r = c.api.stop_all()
     report_stop(c, r)
+
+
+# ---- Backoff, Defer and Cooldown
+
+def cmd_hold(kind):
+    def go(c):
+        tid = c.toy(c.args.toy) if c.args.toy else None
+        cfg = c.api.hold_settings()
+        if kind == "defer" and cfg["dir"] == "above":
+            # the one press that can raise a level
+            for t in c.api.toys():
+                if (tid is None or t["id"] == tid) and t["link"] == "connected" and not t.get("hold"):
+                    c.guard(t["deferTo"], "Defer on %s" % t["name"])
+        r = c.api.press_hold(kind, tid)
+        c.out.data(r)
+        what = {"backoff": "off for 60 s, then base until the item ends",
+                "defer": "%d %s the current level for %s, then 30 s back" % (cfg["amount"], cfg["dir"], fmt_time(cfg["dur"])),
+                "cooldown": "down to base for %d s, then 30 s back" % cfg["cool"]}[kind]
+        if r["held"]:
+            c.out.line("%s on %s: %s" % (HOLD_NAME[kind], ", ".join(r["held"]), what))
+        for k in r["kept"]:
+            c.out.line("nothing changed on %s: %s is already in effect" % (k["toy"], HOLD_NAME[k["kind"]]))
+    return go
+
+
+def cmd_end_early(c):
+    tid = c.toy(c.args.toy) if c.args.toy else None
+    held = [t for t in c.api.toys() if t.get("hold") and (tid is None or t["id"] == tid)]
+    if not held:
+        raise Refused("nothing is held, so there is nothing to end. Nothing was sent.")
+    open_ = [t for t in held if t["hold"]["canEnd"]]
+    if not open_:
+        waits = [t["hold"]["endIn"] for t in held if t["hold"]["kind"] == "backoff"]
+        if waits:
+            raise Refused("a Backoff is off at least 10 s: it can be ended in %s. Nothing was sent." % fmt_time(max(1, min(waits))))
+        raise Refused("it is already on its way back. Nothing was sent.")
+    # ending a Backoff puts the toy straight back to its base level
+    for t in open_:
+        if t["hold"]["kind"] == "backoff":
+            c.guard(t["base"], "ending the Backoff on %s" % t["name"])
+    r = c.api.end_holds(tid)
+    c.out.data(r)
+    c.out.line("ended early on %s" % ", ".join(r["ended"]) if r["ended"] else "nothing was ended")
+
+
+def cmd_holds(c):
+    key, value = c.args.key, c.args.value
+    if key is None:
+        cfg = c.api.hold_settings()
+        c.out.data(cfg)
+        c.out.line("Defer goes %d %s the current level for %s; Cooldown lasts %d s. Backoff is 60 s." % (cfg["amount"], cfg["dir"], fmt_time(cfg["dur"]), cfg["cool"]))
+        for t in c.api.toys():
+            if t.get("hold"):
+                c.out.line("%s: held by %s, %s left" % (t["name"], HOLD_NAME[t["hold"]["kind"]], fmt_time(t["hold"]["left"])))
+        return
+    if value is None:
+        raise Usage("say what to set it to, like `holds %s %s`" % (key, {"dir": "below", "amount": "2", "dur": "60s", "cool": "90"}[key]))
+    if key == "dir":
+        if value not in ("below", "above"):
+            raise Usage("dir is below or above")
+        v = value
+    elif key == "dur":
+        v = parse_duration(value)
+        if v > MAX_DEFER_SECS:
+            raise Usage("a Defer lasts at most %s" % fmt_time(MAX_DEFER_SECS))
+    else:
+        if not value.isdigit():
+            raise Usage("cannot read %r as a number" % value)
+        v = int(value)
+        if key == "amount" and v > MAX_DEFER_AMOUNT:
+            raise Usage("a Defer moves at most %d levels" % MAX_DEFER_AMOUNT)
+        if key == "cool" and v not in COOLDOWN_SECS:
+            raise Usage("a Cooldown lasts %s seconds" % ", ".join(map(str, COOLDOWN_SECS)))
+    r = c.api.set_hold_settings(**{key: v})
+    c.out.data(r)
+    c.out.line("%s set to %s" % (key, r[key]))
 
 
 # ---- playlists
@@ -1240,6 +1344,14 @@ def build_parser():
     cmd("run", cmd_run, "run at exact levels for a time, then stop (5 30s, or 5,3 2m)", toy, A("levels"), A("time"),
         A("--wait", action="store_true", help="wait until it has finished; Ctrl-C stops the toy"))
     cmd("stop", cmd_stop, "stop toys (all, or the ones named). Exit status 4 if a stop did not reach a toy", A("toys", nargs="*", metavar="toy"))
+
+    which = A("toy", nargs="?", help="one toy; without it, every connected toy")
+    cmd("backoff", cmd_hold("backoff"), "off for 60 s, then base until the item ends", which)
+    cmd("defer", cmd_hold("defer"), "a set amount below (or above) the current level for a while, then 30 s back", which)
+    cmd("cooldown", cmd_hold("cooldown"), "down to base for a while, then 30 s back", which)
+    cmd("end-early", cmd_end_early, "end a Backoff (after 10 s), Defer or Cooldown early", which)
+    cmd("holds", cmd_holds, "show what Backoff, Defer and Cooldown are doing and set to; or change a setting",
+        A("key", nargs="?", choices=["dir", "amount", "dur", "cool"]), A("value", nargs="?"))
 
     pl = sub.add_parser("playlist", help="a toy's playlist", description="a toy's playlist", parents=[common])
     plsub = pl.add_subparsers(dest="sub", metavar="SUBCOMMAND")

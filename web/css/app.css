@@ -216,3 +216,34 @@ dialog::backdrop { background: rgba(5,15,18,.55); }
 .pick:first-child { border-top: 0; }
 .pick canvas { height: 34px; grid-column: 1 / -1; background: var(--paper); border-radius: 6px; }
 .empty-hint { padding: 20px 22px; color: var(--ink-2); }
+
+/* Backoff, Defer and Cooldown */
+.hold-acts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding: 0 22px 16px; }
+.act { display: flex; flex-direction: column; align-items: center; justify-content: flex-start; gap: 2px; min-height: 84px; padding: 10px; border: 2px solid var(--line-strong); border-radius: 16px; background: var(--surface); cursor: pointer; }
+.act strong { font-size: 21px; font-weight: 660; font-stretch: 88%; }
+.act:hover:not(:disabled) { border-color: var(--ink); background: var(--sunk); }
+.act:disabled { opacity: .45; cursor: default; }
+.act[data-on="true"] { border-color: var(--caution); background: color-mix(in srgb, var(--caution) 14%, var(--surface)); }
+.act[data-on="true"]:disabled { opacity: .85; }
+.hold-set { display: flex; flex-wrap: wrap; gap: 12px 22px; align-items: flex-end; padding: 14px 22px 18px; border-top: 1px solid var(--line); }
+.held-note { margin-top: 10px; padding: 6px 10px; border-radius: 10px; border: 2px solid var(--caution); font-size: 13px; font-weight: 560; }
+.hold-dock { position: fixed; left: 12px; right: 12px; bottom: 12px; max-width: 900px; max-height: 60vh; margin: 0 auto; z-index: 15; display: flex; align-items: center; gap: 14px; padding: 12px; background: var(--surface); border: 3px solid var(--caution); border-radius: 18px; box-shadow: 0 14px 36px -10px rgba(0,0,0,.55); }
+.hold-rows { flex: 1; min-width: 0; max-height: calc(60vh - 30px); overflow-y: auto; display: grid; gap: 8px; }
+.hold-row { display: flex; align-items: center; gap: 12px; line-height: 1.35; }
+.hold-left { font-size: 30px; line-height: 1.2; min-width: 2.4em; }
+.hold-text { display: block; font-size: 13px; }
+.hold-end { font-size: 19px; font-weight: 700; min-height: 64px; min-width: 220px; padding: 0 22px; border: 0; border-radius: 14px; background: var(--caution); color: #fff; cursor: pointer; }
+:root[data-theme="dark"] .hold-end:not(:disabled) { color: #201001; }
+.hold-end:disabled { background: var(--sunk); color: var(--ink-2); border: 2px dashed var(--caution); cursor: default; }
+body.holding { padding-bottom: 260px; }
+body.holding .toast { bottom: 240px; }
+@media (max-width: 700px) {
+  .hold-acts { padding: 0 14px 14px; gap: 6px; }
+  .act strong { font-size: 17px; } .act .fine { font-size: 11px; }
+  .hold-set { padding: 12px 14px 16px; }
+  .hold-dock { flex-direction: column; align-items: stretch; gap: 10px; padding: 10px; }
+  .hold-rows { max-height: 30vh; }
+  .hold-left { font-size: 24px; }
+  .hold-end { min-width: 0; min-height: 54px; }
+  body.holding { padding-bottom: 330px; }
+}

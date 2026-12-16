@@ -46,6 +46,23 @@ applies while playing; a stop is immediate. These limits are proposals.
 - **Stop** is always on screen and is also the `Esc` key. It stops every toy and
   sets every base level to 0. `Space` starts or pauses the session.
 
+## Backoff, Defer and Cooldown
+
+Copied from the DG-LAB console (`src/hold.rs` there and here), with amounts scaled
+from 200 levels to 20. The routes and rules are in [API.md](API.md#backoff-defer-and-cooldown).
+
+- A hold replaces the level a toy is given, `clamp(base + item offset, 0, max)`;
+  the waveform still multiplies it. Base and playlist are never edited, so there is
+  always something to go back to.
+- Each is pressed once: a repeat, or a weaker one, does nothing. This differs from
+  the DG-LAB console, where pressing again starts the time again.
+- A reduction takes effect at once, also on the machine; only the climb back obeys
+  its 2 levels a second.
+- **Cooldown goes down to base**, so it changes nothing on an item whose offset is
+  0 or negative.
+- The server keeps the time, so a closed page or a finished script does not strand
+  a hold, and Stop can cancel it.
+
 ## Pattern and waveform files
 
 A pattern holds no samples. It points to waveforms (by slug), in `library/patterns/<slug>.json`:

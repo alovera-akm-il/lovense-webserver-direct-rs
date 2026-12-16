@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::{
     config::ToyConf,
+    hold::{self, Hold, HoldKind, HoldSettings, Step},
     model::*,
 };
 
@@ -82,6 +83,8 @@ pub struct PlaylistState {
     pub pos: f64,
     /// Play order: the identity, unless shuffled.
     order: Vec<usize>,
+    /// Goes up each time an item ends, is skipped or is replaced, which is what releases a hold.
+    turn: u64,
 }
 
 struct Run {
@@ -113,6 +116,79 @@ pub struct Toy {
     /// After a lost link: the toy may be vibrating and nothing can reach it.
     pub may_be_running: bool,
     missing_noted: bool,
+    /// Backoff, Defer or Cooldown in effect.
+    pub hold: Option<Hold>,
+    /// A Backoff has run its time: the item that is playing stays at base until it ends.
+    pub at_base: bool,
+    turn_seen: u64,
+}
+
+impl Toy {
+    /// The level a motor is given by the base and the item that is playing, before the waveform shapes it.
+    fn item_level(&self, m: usize) -> u8 {
+        let offset = match self.pl.order.get(self.pl.index).and_then(|&o| self.pl.items.get(o)) {
+            Some(it) if self.pl.status == Status::Playing && !self.at_base => it.level,
+            _ => 0,
+        };
+        (self.base[m] as i32 + offset).clamp(0, self.max_level as i32) as u8
+    }
+
+    /// The level a hold keeps a motor at, before it starts to climb back.
+    fn held_level(&self, m: usize, h: &Hold, settings: &HoldSettings) -> u8 {
+        let base = self.base[m];
+        match h.kind {
+            HoldKind::Backoff => 0,
+            HoldKind::Defer => {
+                let v = settings.defer_level(h.reference(m, base));
+                let v = if self.pl.status == Status::Paused { v.min(base) } else { v };
+                v.min(self.max_level)
+            }
+            HoldKind::Cooldown => h.level[m].min(base).min(self.max_level),
+        }
+    }
+
+    /// The level a motor is given now: the item's, or what a hold makes of it.
+    fn level_now(&self, m: usize, settings: &HoldSettings) -> u8 {
+        match &self.hold {
+            Some(h) if h.ramping => hold::climb(h.from[m], self.item_level(m), h.elapsed).min(self.max_level),
+            Some(h) => self.held_level(m, h, settings),
+            None => self.item_level(m),
+        }
+    }
+
+    fn levels_now(&self, settings: &HoldSettings) -> Vec<u8> {
+        (0..self.base.len()).map(|m| self.level_now(m, settings)).collect()
+    }
+
+    /// Stop ends every hold but a Backoff, which keeps counting with no item left to cut it short.
+    fn hold_stop(&mut self) {
+        self.at_base = false;
+        match &mut self.hold {
+            Some(h) if h.kind == HoldKind::Backoff => {
+                h.free = true;
+                h.item_over = false;
+            }
+            _ => self.hold = None,
+        }
+    }
+
+    /// An error if a hold forbids raising this toy.
+    fn refuse_raise(&self) -> Result<(), EngineError> {
+        match &self.hold {
+            Some(h) => Err(EngineError::Conflict(format!("{} is held by {}, so nothing can raise it yet", self.name, h.kind.label()))),
+            None => Ok(()),
+        }
+    }
+}
+
+/// What a button press did.
+#[derive(Debug, Default)]
+pub struct Pressed {
+    /// Toys the button now holds.
+    pub held: Vec<String>,
+    /// Toys left as they were, with the hold that is already on them.
+    pub kept: Vec<(String, HoldKind)>,
+    pub effects: Vec<Effect>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -134,6 +210,8 @@ pub struct Session {
 pub struct Core {
     pub toys: Vec<Toy>,
     pub session: Session,
+    /// What Defer and Cooldown do; changes apply to holds already running.
+    pub holds: HoldSettings,
     waveforms: HashMap<String, Waveform>,
     patterns: HashMap<String, Pattern>,
     last_tick: Option<Instant>,
@@ -159,13 +237,16 @@ fn toy_from(c: &ToyConf) -> Toy {
         battery: None,
         rssi: None,
         base: vec![0; n],
-        pl: PlaylistState { mode: Mode::Loop, items: vec![], status: Status::Stopped, index: 0, pos: 0.0, order: vec![] },
+        pl: PlaylistState { mode: Mode::Loop, items: vec![], status: Status::Stopped, index: 0, pos: 0.0, order: vec![], turn: 0 },
         run: None,
         out_f: vec![0.0; n],
         sent: vec![0; n],
         last_reply: None,
         may_be_running: false,
         missing_noted: false,
+        hold: None,
+        at_base: false,
+        turn_seen: 0,
     }
 }
 
@@ -174,6 +255,7 @@ impl Core {
         Core {
             toys: toys.iter().map(toy_from).collect(),
             session: Session { status: SessionStatus::Stopped, length: 0, elapsed: 0.0, name: None },
+            holds: HoldSettings::default(),
             waveforms: HashMap::new(),
             patterns: HashMap::new(),
             last_tick: None,
@@ -305,6 +387,7 @@ impl Core {
                 t.pl.status = Status::Stopped;
                 t.pl.pos = 0.0;
                 t.run = None;
+                t.hold_stop();
                 t.out_f = vec![0.0; t.base.len()];
                 t.sent = vec![0; t.base.len()];
                 fx.push(Effect::Stop { toy: t.id.clone() });
@@ -380,6 +463,9 @@ impl Core {
                 got
             })
             .collect();
+        if applied.iter().zip(&t.base).any(|(new, old)| new > old) {
+            t.refuse_raise()?;
+        }
         t.base = applied.clone();
         self.bump_ws();
         Ok((applied, clamped))
@@ -395,6 +481,7 @@ impl Core {
         if t.link != LinkState::Connected {
             return Err(EngineError::LinkLost(format!("{} is not connected", t.name)));
         }
+        t.refuse_raise()?;
         let n = t.model.motors();
         if levels.is_empty() || !(levels.len() == 1 || levels.len() == n) {
             return Err(EngineError::Invalid(format!("{} takes 1 or {n} levels", t.model.label())));
@@ -422,6 +509,7 @@ impl Core {
         t.pl.status = Status::Stopped;
         t.pl.pos = 0.0;
         t.base.iter_mut().for_each(|b| *b = 0);
+        t.hold_stop();
         t.out_f = vec![0.0; t.base.len()];
         let reachable = t.link == LinkState::Connected;
         let fx = reachable.then(|| {
@@ -455,6 +543,8 @@ impl Core {
         p.index = 0;
         p.pos = 0.0;
         p.status = Status::Stopped;
+        p.turn += 1;
+        self.update_hold(i, 0.0);
         self.bump_ws();
         Ok(())
     }
@@ -519,6 +609,9 @@ impl Core {
         let removed_slot = p.order.iter().position(|&o| o == index);
         p.items.remove(index);
         p.order = order;
+        if p.items.is_empty() || removed_slot == Some(playing_slot) {
+            p.turn += 1;
+        }
         if p.items.is_empty() {
             p.status = Status::Stopped;
             p.index = 0;
@@ -534,6 +627,7 @@ impl Core {
             }
             p.index = p.index.min(p.items.len() - 1);
         }
+        self.update_hold(i, 0.0);
         self.bump_ws();
         Ok(())
     }
@@ -627,8 +721,129 @@ impl Core {
             Jump::Prev => (p.index + n - 1) % n,
         };
         p.pos = 0.0;
+        p.turn += 1;
+        self.update_hold(i, 0.0);
         self.bump_ws();
         Ok(())
+    }
+
+    // ---- Backoff, Defer and Cooldown ----
+
+    /// Puts a button on one toy, or on every connected toy. Pressing what is already in effect, or something weaker than
+    /// it, leaves that toy as it is.
+    pub fn press_hold(&mut self, kind: HoldKind, id: Option<&str>) -> Result<Pressed, EngineError> {
+        let which: Vec<usize> = match id {
+            Some(id) => {
+                let i = self.idx(id)?;
+                if self.toys[i].link != LinkState::Connected {
+                    return Err(EngineError::LinkLost(format!("{} is not connected", self.toys[i].name)));
+                }
+                vec![i]
+            }
+            None => (0..self.toys.len()).filter(|&i| self.toys[i].link == LinkState::Connected).collect(),
+        };
+        if which.is_empty() {
+            return Err(EngineError::Empty("no toy is connected".into()));
+        }
+        let settings = self.holds;
+        let mut out = Pressed::default();
+        for i in which {
+            let t = &mut self.toys[i];
+            if let Some(h) = &t.hold
+                && h.kind >= kind
+            {
+                out.kept.push((t.id.clone(), h.kind));
+                continue;
+            }
+            let before = t.levels_now(&settings);
+            t.hold = Some(Hold::new(kind, before.clone(), t.base.clone()));
+            t.at_base = false;
+            t.turn_seen = t.pl.turn;
+            let ran = t.run.take().is_some();
+            // down at once, even on a toy that is otherwise only changed gradually
+            let after = t.levels_now(&settings);
+            for (m, out_f) in t.out_f.iter_mut().enumerate() {
+                if ran || after[m] == 0 {
+                    *out_f = 0.0;
+                } else if after[m] < before[m] {
+                    *out_f *= after[m] as f32 / before[m] as f32;
+                }
+            }
+            if ran || kind == HoldKind::Backoff {
+                t.out_f.iter_mut().for_each(|v| *v = 0.0);
+                t.sent = vec![0; t.base.len()];
+                out.effects.push(Effect::Stop { toy: t.id.clone() });
+            }
+            out.held.push(t.id.clone());
+        }
+        if !out.held.is_empty() {
+            self.bump();
+        }
+        Ok(out)
+    }
+
+    /// Ends early whatever can be ended, on one toy or on all. A Defer or Cooldown starts its climb back; a Backoff goes to
+    /// base, once it has been off long enough. Returns the toys that changed.
+    pub fn end_holds(&mut self, id: Option<&str>) -> Result<Vec<String>, EngineError> {
+        if let Some(id) = id {
+            self.idx(id)?;
+        }
+        let settings = self.holds;
+        let mut ended = vec![];
+        for i in 0..self.toys.len() {
+            if id.is_some_and(|id| self.toys[i].id != id) || !self.toys[i].hold.as_ref().is_some_and(Hold::can_end) {
+                continue;
+            }
+            let t = &mut self.toys[i];
+            ended.push(t.id.clone());
+            let Some(mut h) = t.hold.take() else { continue };
+            if h.kind == HoldKind::Backoff {
+                t.at_base = t.pl.status != Status::Stopped;
+            } else {
+                let from = (0..t.base.len()).map(|m| t.held_level(m, &h, &settings)).collect();
+                h.climb_from(from);
+                t.hold = Some(h);
+            }
+        }
+        if !ended.is_empty() {
+            self.bump();
+        }
+        Ok(ended)
+    }
+
+    /// Releases what an ended item releases, and moves a toy's hold on by `dt`. True if what the page shows changed.
+    fn update_hold(&mut self, i: usize, dt: f64) -> bool {
+        let settings = self.holds;
+        let t = &mut self.toys[i];
+        let mut changed = false;
+        if t.turn_seen != t.pl.turn {
+            t.turn_seen = t.pl.turn;
+            changed |= std::mem::take(&mut t.at_base);
+            match &mut t.hold {
+                Some(h) if h.free => {}
+                Some(h) if h.kind == HoldKind::Backoff => h.item_over = true,
+                Some(_) => {
+                    t.hold = None;
+                    changed = true;
+                }
+                None => {}
+            }
+        }
+        let Some(mut h) = t.hold.take() else { return changed };
+        match h.advance(dt, &settings) {
+            Step::Stay => t.hold = Some(h),
+            Step::Climb => {
+                let from = (0..t.base.len()).map(|m| t.held_level(m, &h, &settings)).collect();
+                h.climb_from(from);
+                t.hold = Some(h);
+                changed = true;
+            }
+            Step::Release { at_base } => {
+                t.at_base = at_base && t.pl.status != Status::Stopped;
+                changed = true;
+            }
+        }
+        changed
     }
 
     // ---- session ----
@@ -700,11 +915,9 @@ impl Core {
             let mut stop_now = false;
             let mut finished = false;
             let mut wrapped = false;
-            {
+            let connected = self.toys[ti].link == LinkState::Connected;
+            if connected {
                 let t = &mut self.toys[ti];
-                if t.link != LinkState::Connected {
-                    continue;
-                }
                 if let Some(r) = &mut t.run {
                     r.remaining -= dt;
                     if r.remaining <= 0.0 {
@@ -723,6 +936,7 @@ impl Core {
                         guard += 1;
                         t.pl.pos -= d;
                         t.pl.index += 1;
+                        t.pl.turn += 1;
                         changed = true;
                         if t.pl.index >= t.pl.items.len() {
                             t.pl.index = 0;
@@ -740,6 +954,11 @@ impl Core {
                         t.pl.status = Status::Stopped;
                     }
                 }
+            }
+            // a hold counts on whether or not the toy can be reached
+            changed |= self.update_hold(ti, dt);
+            if !connected {
+                continue;
             }
             // a shuffled list is dealt again after each full cycle
             if wrapped && self.toys[ti].pl.mode == Mode::Shuffle && !finished {
@@ -795,17 +1014,17 @@ impl Core {
             return vec![0.0; n];
         }
         let Some(item) = t.pl.order.get(t.pl.index).and_then(|&o| t.pl.items.get(o)) else { return vec![0.0; n] };
+        let level = t.levels_now(&self.holds);
         let Some(pat) = self.patterns.get(&item.pat) else {
             return self.missing(ti, format!("the pattern '{}' is missing", item.pat));
         };
         let mut out = Vec::with_capacity(n);
-        for m in 0..n {
+        for (m, &level) in level.iter().enumerate() {
             let Some(track) = pat.tracks.get(m).or(pat.tracks.first()) else { return vec![0.0; n] };
             let Some(wf) = self.waveforms.get(&track.wf) else {
                 return self.missing(ti, format!("the waveform '{}' is missing", track.wf));
             };
-            let eff = (t.base[m] as i32 + item.level).clamp(0, t.max_level as i32) as f32;
-            out.push(wave_at(&wf.samples, t.pl.pos, track.speed, track.scale) * eff);
+            out.push(wave_at(&wf.samples, t.pl.pos, track.speed, track.scale) * level as f32);
         }
         out
     }
@@ -840,6 +1059,52 @@ impl Core {
         w
     }
 
+    /// How long the step a hold is in has left, and what follows it: "base", "climb", "level" (the climb is over), or, when
+    /// the item ends first, "next" or "finished".
+    fn hold_left(&self, t: &Toy, h: &Hold) -> (f64, &'static str) {
+        let p = &t.pl;
+        let another = p.mode != Mode::Once || p.index + 1 < p.items.len();
+        let after_item = if another { "next" } else { "finished" };
+        let item = match p.order.get(p.index).and_then(|&o| p.items.get(o)) {
+            Some(it) if p.status == Status::Playing => (it.dur as f64 - p.pos).max(0.0),
+            _ => f64::INFINITY,
+        };
+        let whole = (h.step_secs(&self.holds) - h.elapsed).max(0.0);
+        if h.kind != HoldKind::Backoff {
+            return if item < whole { (item, after_item) } else { (whole, if h.ramping { "level" } else { "climb" }) };
+        }
+        let floor = h.end_in(); // an item ending does not cut it shorter than this
+        if h.free {
+            (whole, "base")
+        } else if h.item_over {
+            // the item has already ended, so what follows it is what is there now
+            (floor, if p.status == Status::Stopped { "finished" } else { "next" })
+        } else {
+            let left = whole.min(item.max(floor));
+            (left, if left < whole { after_item } else { "base" })
+        }
+    }
+
+    fn hold_json(&self, t: &Toy) -> Value {
+        let Some(h) = &t.hold else { return Value::Null };
+        let (left, then) = self.hold_left(t, h);
+        json!({
+            "kind": h.kind, "phase": if h.ramping { "ramp" } else { "hold" }, "free": h.free,
+            // seconds: in this step so far, left of it, and until "End early" can act on a Backoff
+            "elapsed": round1(h.elapsed), "left": round1(left), "endIn": round1(h.end_in()),
+            "then": then, "canEnd": h.can_end(),
+            // per motor: the level it asks for now, and the item's level it goes back to
+            "output": t.levels_now(&self.holds), "to": (0..t.base.len()).map(|m| t.item_level(m)).collect::<Vec<_>>(),
+        })
+    }
+
+    /// Where a Defer pressed now would put each motor.
+    fn defer_to(&self, t: &Toy) -> Vec<u8> {
+        let now = t.levels_now(&self.holds);
+        let would = Hold::new(HoldKind::Defer, now, t.base.clone());
+        (0..t.base.len()).map(|m| t.held_level(m, &would, &self.holds)).collect()
+    }
+
     pub fn toy_json(&self, t: &Toy) -> Value {
         let activity = if t.run.is_some() {
             "run"
@@ -853,6 +1118,7 @@ impl Core {
             "motors": t.model.motor_names(), "address": t.address,
             "link": t.link, "battery": t.battery, "rssi": t.rssi, "maxLevel": t.max_level, "autoConnect": t.auto_connect, "searching": t.searching && t.link != LinkState::Connected,
             "base": t.base,
+            "hold": self.hold_json(t), "atBase": t.at_base, "deferTo": self.defer_to(t),
             // what the toy is being sent; unknown while the link is down
             "output": if t.link == LinkState::Connected { json!(t.sent) } else { Value::Null },
             "activity": activity,
@@ -870,6 +1136,7 @@ impl Core {
             "toys": self.toys.iter().map(|t| self.toy_json(t)).collect::<Vec<_>>(),
             "session": self.session_json(),
             "warnings": self.warnings(),
+            "holdSettings": self.holds,
         })
     }
 
@@ -885,6 +1152,7 @@ impl Core {
                 "id": t.id,
                 "output": if t.link == LinkState::Connected { json!(t.sent) } else { Value::Null },
                 "index": t.pl.index, "pos": round1(t.pl.pos), "status": t.pl.status,
+                "hold": self.hold_json(t), "atBase": t.at_base,
             })).collect::<Vec<_>>(),
         })
     }
@@ -916,6 +1184,10 @@ impl Core {
         self.session.name = Some(s.name.clone());
         self.session.status = SessionStatus::Stopped;
         self.session.elapsed = 0.0;
+        if let Some(mut h) = s.holds {
+            h.sanitize();
+            self.holds = h;
+        }
         for st in &s.toys {
             if self.idx(&st.toy).is_err() {
                 skipped.push(st.toy.clone());
@@ -937,6 +1209,7 @@ impl Core {
             version: 1,
             name: name.to_string(),
             length: self.session.length,
+            holds: Some(self.holds),
             toys: self.toys.iter().map(|t| SessionToy { toy: t.id.clone(), base: t.base.clone(), mode: t.pl.mode, items: t.pl.items.clone() }).collect(),
         }
     }
@@ -1242,7 +1515,7 @@ mod tests {
         assert!(matches!(c.play("h"), Err(EngineError::LinkLost(_))));
         // loading a session starts nothing, only sets base levels
         c.set_link("h", LinkState::Connected);
-        let s = SessionFile { version: 1, name: "S".into(), length: 600, toys: vec![SessionToy { toy: "h".into(), base: vec![9], mode: Mode::Loop, items: vec![item("steady", 5, 0)] }, SessionToy { toy: "gone".into(), base: vec![1], mode: Mode::Loop, items: vec![] }] };
+        let s = SessionFile { version: 1, name: "S".into(), length: 600, holds: None, toys: vec![SessionToy { toy: "h".into(), base: vec![9], mode: Mode::Loop, items: vec![item("steady", 5, 0)] }, SessionToy { toy: "gone".into(), base: vec![1], mode: Mode::Loop, items: vec![] }] };
         let skipped = c.load_session(&s);
         assert_eq!(skipped, vec!["gone".to_string()]);
         let t = c.toy("h").unwrap();
@@ -1318,3 +1591,7 @@ mod tests {
         assert_eq!(n.iter().filter(|n| n.code == "missing_file").count(), 1);
     }
 }
+
+#[cfg(test)]
+#[path = "engine_hold_tests.rs"]
+mod hold_tests;

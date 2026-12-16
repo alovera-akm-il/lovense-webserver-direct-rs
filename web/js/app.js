@@ -154,7 +154,7 @@ function onTick(d) {
   for (const t of d.toys) {
     const live = S.st.toys.find(x => x.id === t.id);
     if (!live) continue;
-    Object.assign(live, { output: t.output, playlist: { ...live.playlist, index: t.index, pos: t.pos, status: t.status } });
+    Object.assign(live, { output: t.output, hold: t.hold, atBase: t.atBase, playlist: { ...live.playlist, index: t.index, pos: t.pos, status: t.status } });
     const h = S.hist[t.id] ||= [];
     h.push({ t: now, out: t.output });
     while (h.length && now - h[0].t > SCOPE_SECS + 2) h.shift();
@@ -286,7 +286,7 @@ function cardHtml(t) {
       <span class="bars" data-bars title="Signal strength"><i style="height:4px"></i><i style="height:7px"></i><i style="height:10px"></i><i style="height:14px"></i></span>
       <button type="button" class="btn btn-sm" data-act="edit">Edit</button></div>
     <div class="battery"><span data-batt-txt>Battery –</span><div class="bar"><i data-batt></i></div></div>
-    ${alert}${motors}
+    ${alert}<p class="held-note" data-held hidden></p>${motors}
     <div class="toy-actions">
       ${canConnect ? '<button type="button" class="btn btn-sm btn-ink" data-act="connect">Connect</button>' : t.link === 'connected' ? '<button type="button" class="btn btn-sm" data-act="disconnect">Disconnect</button>' : '<button type="button" class="btn btn-sm" disabled>Connecting…</button>'}
       <button type="button" class="btn btn-sm" data-act="stoptoy">Stop this toy</button>
@@ -473,7 +473,7 @@ function drawScopes() { const t = toy(S.shown), c = $('#toyPanels .scope canvas'
 /* fast-changing things, on every tick */
 function updateLive() {
   if (!S.st) return;
-  updateSession(); updateCards(); drawTimeline(); drawScopes();
+  updateSession(); updateCards(); Holds.paint(); drawTimeline(); drawScopes();
   const t = toy(S.shown), panel = $('#toyPanels [data-toy]');
   if (t && panel) {
     const pl = t.playlist, it = pl.items[pl.index];

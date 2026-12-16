@@ -137,6 +137,9 @@ pub struct SessionFile {
     pub name: String,
     /// Seconds; 0 means until stopped.
     pub length: u32,
+    /// The Defer and Cooldown settings; absent in a session saved before there were any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holds: Option<crate::hold::HoldSettings>,
     pub toys: Vec<SessionToy>,
 }
 

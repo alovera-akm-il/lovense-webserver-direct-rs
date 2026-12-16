@@ -24,6 +24,7 @@ use crate::{
     app::App,
     engine::Jump,
     error::ApiError,
+    hold::HoldKind,
     model::{Item, Mode, Model},
     store::Kind,
     upload::MAX_UPLOAD,
@@ -65,6 +66,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/toys/{id}/run", post(run))
         .route("/toys/{id}/stop", post(stop_toy))
         .route("/stop", post(stop_all))
+        .route("/holds", post(press_holds))
+        .route("/holds/end", post(end_holds))
+        .route("/holds/settings", get(hold_settings).patch(patch_hold_settings))
+        .route("/toys/{id}/holds", post(press_hold))
+        .route("/toys/{id}/holds/end", post(end_hold))
         .route("/toys/{id}/playlist", get(get_playlist).put(put_playlist))
         .route("/toys/{id}/playlist/mode", put(set_mode))
         .route("/toys/{id}/playlist/items", post(add_item))
@@ -240,6 +246,31 @@ async fn stop_toy(State(app): S, Path(id): Path<String>) -> R {
 }
 async fn stop_all(State(app): S) -> R {
     Ok(Json(app.stop_all().await))
+}
+
+// ---- Backoff, Defer and Cooldown ----
+
+#[derive(Deserialize)]
+struct HoldReq {
+    kind: HoldKind,
+}
+async fn press_holds(State(app): S, J(b): J<HoldReq>) -> R {
+    Ok(Json(app.press_hold(b.kind, None)?))
+}
+async fn press_hold(State(app): S, Path(id): Path<String>, J(b): J<HoldReq>) -> R {
+    Ok(Json(app.press_hold(b.kind, Some(&id))?))
+}
+async fn end_holds(State(app): S) -> R {
+    Ok(Json(app.end_holds(None)?))
+}
+async fn end_hold(State(app): S, Path(id): Path<String>) -> R {
+    Ok(Json(app.end_holds(Some(&id))?))
+}
+async fn hold_settings(State(app): S) -> R {
+    Ok(Json(app.hold_settings_json()))
+}
+async fn patch_hold_settings(State(app): S, J(b): J<Value>) -> R {
+    Ok(Json(app.patch_hold_settings(b)?))
 }
 
 // ---- playlists ----

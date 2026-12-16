@@ -50,6 +50,7 @@ limits it to this computer; `"wifi"` is the Wi-Fi interface's address only.
 - **Stop always works** as far as it can. It never fails because something else
   is busy, and it tells you, toy by toy, whether it **reached** the toy. A level
   still waiting to be written when a stop is sent is dropped.
+- **Nothing raises a held toy** (see [Backoff, Defer and Cooldown](#backoff-defer-and-cooldown)).
 - **A lost link is an error, not a silent success.** The toy is shown as `lost` with `mayBeRunning: true`, its playlist is paused, and it is reconnected and stopped, never resumed, when it comes back. Commands for a toy that is
   not connected are refused with `link_lost`.
 - **Nothing starts by itself.** Loading a playlist, a session or a pattern, and a
@@ -96,6 +97,9 @@ A toy:
 - `battery` is the last percentage the toy reported, so it can be old when the toy
   is not connected. A mains-powered machine always reports 100.
 - `activity` is `idle`, `playlist` or `run`.
+- `hold` is `null`, or the Backoff, Defer or Cooldown in effect (below). `atBase`
+  is true when a Backoff has run its time and the current item stays at base.
+  `deferTo` is where a Defer pressed now would put each motor.
 - `output` is what the toy is being sent now, per motor.
 - `lastReply` is the toy's last answer, so a script can tell a command arrived.
 
@@ -107,12 +111,61 @@ and Python's `urllib` can read it. Each message has a name and a JSON body:
 | Event | When | Body |
 |---|---|---|
 | `state` | On connecting, and whenever anything other than the clocks changes | The same as `GET /state` |
-| `tick` | Four times a second | Session clock, and for each toy `output`, `pos`, `index` |
+| `tick` | Four times a second | Session clock, and for each toy `output`, `pos`, `index`, `status`, `hold`, `atBase` |
 | `notice` | Something worth telling | `{ "level": "warn", "toy": "edger", "code": "link_lost", "message": "..." }` |
 
 A comment line (`: ping`) arrives every 15 seconds, so a quiet stream is not a
 dead one. After a dropped connection, reconnect and the first message is the whole
 state again.
+
+## Backoff, Defer and Cooldown
+
+Three buttons that ease a toy off for a while without touching its base levels or
+playlist. They work as in the DG-LAB console, with its amounts brought down from 200
+levels to 20. A hold replaces the level the toy would be given (base plus the
+item's offset); the waveform still shapes it.
+
+| Button | What it does | How it ends |
+|---|---|---|
+| `backoff` | Off at once for 60 s, then base | The current item stays at base until it ends. If it ends first, so does the Backoff, but the toy is always off for at least 10 s |
+| `defer` | `amount` below (or above) the current level for `dur` seconds | Climbs back over 30 s along an S-shaped curve |
+| `cooldown` | Down to base for `cool` seconds, never raising a toy that is already lower | The same climb |
+
+| Request | Does |
+|---|---|
+| `POST /holds` `{"kind": "backoff"}` | Presses the button on every connected toy |
+| `POST /toys/{id}/holds` `{"kind": "defer"}` | On one toy |
+| `POST /holds/end`, `POST /toys/{id}/holds/end` | Ends early what can be ended: a Defer or Cooldown starts its climb; a Backoff older than 10 s goes to base |
+| `GET /holds/settings` | `{ "dir": "below", "amount": 2, "dur": 60, "cool": 90 }` (the defaults) |
+| `PATCH /holds/settings` | Changes any of them: `dir` `below`/`above`, `amount` 0 to 5, `dur` 1 to 120, `cool` 90, 120 or 180. Applies at once, also to a running hold |
+
+A press replies `{"kind": "...", "held": ["edger"], "kept": [{"toy": "hush2-17", "kind": "backoff"}]}`.
+
+- **Pressing what is already in effect does nothing**, and the time is not started
+  again. A stronger button takes over (Backoff over Cooldown over Defer); a weaker
+  one does nothing. Those toys are listed in `kept`.
+- **Item timers and the session clock keep running.** A Defer or Cooldown ends
+  when the toy's item ends, is skipped or is replaced. Pausing does not stop a
+  hold's time.
+- **While a toy is held**, `run`, raising its base and loading a session over a
+  Backoff are refused with `conflict` (409). Lowering still works. A press ends a
+  `run` that is going on.
+- **Stop** ends a Defer or Cooldown. A Backoff keeps counting through it, so
+  nothing can start the toy again until its minute is over.
+- The settings are saved in `preferences.json` and with a saved session.
+
+A toy's `hold`:
+
+```json
+{ "kind": "cooldown", "phase": "hold", "free": false,
+  "elapsed": 4.2, "left": 85.8, "endIn": 0, "canEnd": true,
+  "then": "climb", "output": [8, 8], "to": [14, 14] }
+```
+
+`phase` is `hold` or `ramp` (climbing back). `left` is the seconds left of it, and
+`then` what follows: `climb`, `level`, `base`, `next` or `finished`. `output` is
+the level asked for now and `to` the item's own level. `free` is a Backoff that a
+Stop has been through.
 
 ## Controlling toys
 

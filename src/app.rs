@@ -21,6 +21,7 @@ use crate::{
     config::{Entry, ToyConf},
     engine::{Core, Effect, Jump, LinkState},
     error::ApiError,
+    hold::{HoldKind, HoldSettings},
     link::{Found, LinkEvent, ToyLink},
     model::*,
     protocol::{self, Reply},
@@ -78,6 +79,7 @@ impl App {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7);
         let mut core = Core::new(&store.prefs.toys, seed);
         core.restore(&store.load_workspace());
+        core.holds = store.prefs.holds;
         let (events, _) = broadcast::channel(256);
         let app = Arc::new(App { core: Mutex::new(core), store: Mutex::new(store), link, events, workers: Mutex::new(HashMap::new()), errors: Mutex::new(HashMap::new()), scan: Mutex::new(vec![]), awake: Mutex::new(Awake::default()), started: Instant::now(), reconnect_ms: std::sync::atomic::AtomicU64::new(RECONNECT_WAIT.as_millis() as u64) });
         app.refresh_library();
@@ -410,6 +412,62 @@ impl App {
         Ok(json!({"toy": id, "applied": applied, "clamped": clamped, "secs": secs}))
     }
 
+    // ---- Backoff, Defer and Cooldown ----
+
+    /// Puts a button on one toy, or on every connected toy.
+    pub fn press_hold(&self, kind: HoldKind, id: Option<&str>) -> Result<Value, ApiError> {
+        let p = lock(&self.core).press_hold(kind, id)?;
+        self.dispatch(p.effects);
+        if !p.held.is_empty() {
+            info!("{}: {}", kind.label(), p.held.join(", "));
+        }
+        let kept: Vec<Value> = p.kept.iter().map(|(toy, kind)| json!({"toy": toy, "kind": kind})).collect();
+        Ok(json!({"kind": kind, "held": p.held, "kept": kept}))
+    }
+
+    pub fn end_holds(&self, id: Option<&str>) -> Result<Value, ApiError> {
+        let ended = lock(&self.core).end_holds(id)?;
+        if !ended.is_empty() {
+            info!("ended early on {}", ended.join(", "));
+        }
+        Ok(json!({"ended": ended}))
+    }
+
+    pub fn hold_settings_json(&self) -> Value {
+        json!(lock(&self.core).holds)
+    }
+
+    /// Changes what Defer and Cooldown do. Only the fields sent are changed.
+    pub fn patch_hold_settings(&self, patch: Value) -> Result<Value, ApiError> {
+        let Some(p) = patch.as_object() else { return Err(ApiError::bad_request("send a JSON object")) };
+        let mut cur = json!(lock(&self.core).holds);
+        for (k, v) in p {
+            if cur.get(k).is_none() {
+                return Err(ApiError::invalid(format!("unknown setting {k}: there are dir, amount, dur and cool")));
+            }
+            cur[k.as_str()] = v.clone();
+        }
+        let mut h: HoldSettings = serde_json::from_value(cur).map_err(|e| ApiError::invalid(e.to_string()))?;
+        h.sanitize();
+        {
+            let mut c = lock(&self.core);
+            c.holds = h;
+            c.rev += 1;
+        }
+        self.save_hold_settings()?;
+        Ok(json!(h))
+    }
+
+    fn save_hold_settings(&self) -> Result<(), ApiError> {
+        let h = lock(&self.core).holds;
+        let mut s = lock(&self.store);
+        if s.prefs.holds != h {
+            s.prefs.holds = h;
+            s.save_prefs().map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
+        }
+        Ok(())
+    }
+
     // ---- playlists ----
 
     pub fn playlist_json(&self, id: &str) -> Result<Value, ApiError> {
@@ -541,7 +599,16 @@ impl App {
             let model = self.model_of(&t.toy)?;
             lock(&self.store).check_items(model, &t.items)?;
         }
+        // a Backoff keeps counting through a load, and a load may raise the base: so not during one
+        let backed_off: Vec<String> = {
+            let c = lock(&self.core);
+            f.toys.iter().filter(|t| c.toy(&t.toy).is_ok_and(|x| x.hold.as_ref().is_some_and(|h| h.kind == HoldKind::Backoff))).map(|t| t.toy.clone()).collect()
+        };
+        if !backed_off.is_empty() {
+            return Err(ApiError::new(StatusCode::CONFLICT, "conflict", format!("{} is held by Backoff; load the session when it is over", backed_off.join(", "))).with("toys", backed_off));
+        }
         lock(&self.core).load_session(&f);
+        self.save_hold_settings()?;
         Ok(self.state())
     }
 

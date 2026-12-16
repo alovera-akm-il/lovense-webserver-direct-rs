@@ -4,6 +4,7 @@ pub mod awake;
 pub mod config;
 pub mod defaults;
 pub mod engine;
+pub mod hold;
 pub mod error;
 pub mod link;
 pub mod logging;

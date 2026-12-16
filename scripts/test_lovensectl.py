@@ -748,5 +748,71 @@ class WithToken(unittest.TestCase):
             server.stop()
 
 
+@unittest.skipUnless(find_binary(), "no lovense-webserver-direct program found: run `cargo build` first")
+class Holds(unittest.TestCase):
+    """Backoff, Defer and Cooldown. A Backoff cannot be cleared quickly, so each test has its own server."""
+
+    def setUp(self):
+        self.server = Server()
+        self.api = api = L.Client(self.server.url)
+        api.scan(1)
+        api.add_toy("SIM:00:00:00:00:02", "Hush2_17")
+        api.connect("hush2-17")
+        api.base("hush2-17", 8)
+
+    def tearDown(self):
+        self.server.stop()
+
+    def cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = L.main(["--url", self.server.url] + list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_backoff_is_pressed_once_and_cannot_be_ended_at_once(self):
+        code, out, _ = self.cli("backoff")
+        self.assertEqual((code, "Backoff on hush2-17" in out), (0, True), out)
+        code, out, _ = self.cli("backoff")
+        self.assertEqual((code, "nothing changed on hush2-17" in out), (0, True), out)
+        self.assertIn("held by Backoff", self.cli("status")[1])
+        code, _, err = self.cli("end-early")
+        self.assertEqual((code, "at least 10 s" in err), (L.EXIT_USAGE, True), err)
+        code, _, err = self.cli("run", "hush", "5", "5s")
+        self.assertEqual((code, "held by Backoff" in err), (L.EXIT_FAILED, True), err)
+        self.assertEqual(self.cli("base", "hush", "9")[0], L.EXIT_FAILED)
+        self.assertEqual(self.cli("base", "hush", "3")[0], 0)
+
+    def test_a_stronger_hold_takes_over_and_can_be_ended(self):
+        self.assertIn("2 below the current level", self.cli("defer", "hush")[1])
+        self.assertIn("Cooldown on hush2-17", self.cli("cooldown")[1])
+        self.assertIn("Cooldown is already in effect", self.cli("defer")[1])
+        self.assertEqual(self.api.toy("hush2-17")["hold"]["kind"], "cooldown")
+        code, out, _ = self.cli("end-early", "hush")
+        self.assertEqual((code, "ended early on hush2-17" in out), (0, True), out)
+        code, _, err = self.cli("end-early")
+        self.assertEqual((code, "on its way back" in err), (L.EXIT_USAGE, True), err)
+
+    def test_nothing_to_end_and_no_toy_connected(self):
+        self.assertIn("nothing is held", self.cli("end-early")[2])
+        self.api.disconnect("hush2-17")
+        code, _, err = self.cli("cooldown")
+        self.assertEqual((code, "no toy is connected" in err), (L.EXIT_FAILED, True), err)
+
+    def test_settings(self):
+        self.assertIn("2 below", self.cli("holds")[1])
+        for argv in (("dir", "above"), ("amount", "5"), ("dur", "2m"), ("cool", "180")):
+            self.assertEqual(self.cli("holds", *argv)[0], 0, argv)
+        self.assertEqual(self.api.hold_settings(), {"dir": "above", "amount": 5, "dur": 120, "cool": 180})
+        for argv in (("amount", "6"), ("dur", "3m"), ("cool", "100"), ("dir", "up"), ("amount",)):
+            self.assertEqual(self.cli("holds", *argv)[0], L.EXIT_USAGE, argv)
+
+    def test_a_defer_that_would_raise_a_high_level_needs_yes(self):
+        self.api.set_hold_settings(dir="above", amount=5)
+        self.api.base("hush2-17", 10)
+        code, _, err = self.cli("defer")
+        self.assertEqual((code, "--yes" in err), (L.EXIT_USAGE, True), err)
+        self.assertEqual(self.cli("--yes", "defer")[0], 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -13,6 +13,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use crate::hold::HoldSettings;
 use crate::model::{LEVEL_MAX, Model};
 
 pub const APP: &str = "lovense-webserver-direct";
@@ -31,6 +32,8 @@ pub struct Prefs {
     pub toys: Vec<ToyConf>,
     pub links: Vec<LinkConf>,
     pub safety: Safety,
+    /// What the Defer and Cooldown buttons do.
+    pub holds: HoldSettings,
     pub log: LogConf,
     pub library: Index,
     /// Whether the built-in waveforms and patterns have been written once; deleting them later sticks.
@@ -120,6 +123,7 @@ impl Default for Prefs {
             toys: vec![],
             links: vec![LinkConf { id: "local".into(), kind: "bluez".into(), adapter: String::new() }],
             safety: Safety::default(),
+            holds: HoldSettings::default(),
             log: LogConf::default(),
             library: Index::default(),
             seeded_defaults: false,
@@ -146,6 +150,7 @@ impl Prefs {
     /// Puts every value back in range. Called after loading and after any change.
     pub fn clamp(&mut self) {
         self.version = 1;
+        self.holds.sanitize();
         if self.port == 0 {
             self.port = DEFAULT_PORT;
         }

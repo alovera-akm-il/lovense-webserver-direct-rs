@@ -420,6 +420,46 @@ async fn a_lost_link_is_retried_even_when_auto_connect_is_off() {
 }
 
 #[tokio::test]
+async fn backoff_quiets_every_toy_once_and_refuses_what_would_raise_it() {
+    let h = H::new("holds").await;
+    h.connect_both().await;
+    h.ok(Method::PUT, "/toys/edger/base", Some(json!({"levels": 10}))).await;
+    h.post("/toys/edger/run", json!({"levels": 12, "secs": 100})).await;
+    let sim = h.sim.clone();
+    h.until("the run", 3, || sim.levels(EDGE) == [12, 12]).await;
+
+    let v = h.post("/holds", json!({"kind": "backoff"})).await;
+    assert_eq!(v["held"], json!(["edger", "hush2-17"]));
+    h.until("quiet", 3, || sim.levels(EDGE) == [0, 0]).await;
+    let again = h.post("/holds", json!({"kind": "backoff"})).await;
+    assert_eq!(again["held"], json!([]), "pressing it again does nothing");
+    assert_eq!(again["kept"][0], json!({"toy": "edger", "kind": "backoff"}));
+
+    assert_eq!(h.get("/toys/edger").await["hold"]["kind"], "backoff");
+    h.fails(Method::POST, "/toys/edger/run", Some(json!({"levels": 5, "secs": 5})), StatusCode::CONFLICT, "conflict").await;
+    h.fails(Method::PUT, "/toys/edger/base", Some(json!({"levels": 11})), StatusCode::CONFLICT, "conflict").await;
+    h.ok(Method::PUT, "/toys/edger/base", Some(json!({"levels": 4}))).await;
+    let slug = h.post("/session/save", json!({"name": "Held"})).await["slug"].as_str().unwrap().to_string();
+    h.fails(Method::POST, &format!("/library/sessions/{slug}/load"), None, StatusCode::CONFLICT, "conflict").await;
+
+    h.ok(Method::POST, "/stop", None).await;
+    assert_eq!(h.get("/toys/edger").await["hold"]["free"], true, "a Backoff counts on through a stop");
+    assert_eq!(h.post("/holds/end", json!({})).await["ended"], json!([]), "not before ten seconds");
+}
+
+#[tokio::test]
+async fn hold_settings_are_kept_in_range_and_saved() {
+    let h = H::new("hold-settings").await;
+    assert_eq!(h.get("/holds/settings").await, json!({"dir": "below", "amount": 2, "dur": 60, "cool": 90}));
+    let v = h.ok(Method::PATCH, "/holds/settings", Some(json!({"dir": "above", "amount": 50}))).await;
+    assert_eq!(v, json!({"dir": "above", "amount": 5, "dur": 60, "cool": 90}));
+    assert_eq!(h.get("/state").await["holdSettings"], v);
+    h.fails(Method::PATCH, "/holds/settings", Some(json!({"nope": 1})), StatusCode::UNPROCESSABLE_ENTITY, "invalid").await;
+    let saved: Value = serde_json::from_slice(&std::fs::read(h.root.join("preferences.json")).unwrap()).unwrap();
+    assert_eq!(saved["holds"], v);
+}
+
+#[tokio::test]
 async fn a_level_still_waiting_is_never_written_after_a_stop() {
     use lovense_webserver_direct::engine::Effect;
     let h = H::new("stop-race").await;
