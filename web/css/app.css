@@ -97,6 +97,8 @@ select, input[type="text"], input[type="number"] { background: var(--sunk); bord
 .seg button.on { background: var(--ink); color: var(--paper); }
 
 .transport { display: flex; align-items: center; gap: 16px; padding: 14px 22px 20px; border-top: 1px solid var(--line); flex-wrap: wrap; }
+.sess-tools { align-items: flex-end; }
+.sess-tools .stepper button { height: 34px; }   /* as tall as the button beside it */
 .sess-run { flex: 1 1 260px; }
 .clock { font-size: 22px; }
 .bar { height: 6px; margin-top: 8px; border-radius: 99px; background: var(--line); overflow: hidden; }
