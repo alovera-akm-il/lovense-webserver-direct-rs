@@ -192,8 +192,17 @@ dialog::backdrop { background: rgba(5,15,18,.55); }
 
 .link-status.off { color: var(--stop); }
 .badge { display: inline-block; font-size: 12px; font-weight: 640; padding: 1px 8px; border-radius: 99px; border: 1px solid var(--line-strong); color: var(--ink-2); }
-.badge.connected { color: var(--ok); border-color: var(--ok); } .badge.lost { color: var(--stop); border-color: var(--stop); }
-.badge.connecting { color: var(--caution); border-color: var(--caution); }
+.badge.connected { color: var(--ok); border-color: var(--ok); }
+/* status lights: green connected, yellow looking for it, red not connected (blinking: link lost) */
+.led { display: inline-block; flex: none; width: 11px; height: 11px; border-radius: 50%; margin-right: 7px; vertical-align: baseline; }
+.led.green { background: #27b060; box-shadow: 0 0 0 3px color-mix(in srgb, #27b060 25%, transparent); }
+.led.yellow { background: #f0b400; box-shadow: 0 0 0 3px color-mix(in srgb, #f0b400 28%, transparent); }
+.led.red { background: #e0343f; box-shadow: 0 0 0 3px color-mix(in srgb, #e0343f 25%, transparent); }
+.led.lost { animation: blink 1s infinite; }
+@media (prefers-reduced-motion: reduce) { .led.lost { animation: none; } }
+.battery .bar i.low { background: var(--stop); }
+.battery.stale { opacity: .65; }
+.seg-batt { font-weight: 500; font-size: 12px; opacity: .75; }
 .toy-actions { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
 .found { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 8px 12px; align-items: center; padding: 10px 0; border-top: 1px solid var(--line); }
 .found:first-child { border-top: 0; }

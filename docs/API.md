@@ -76,7 +76,7 @@ A toy:
 {
   "id": "edger", "name": "Edger", "model": "edge",
   "motors": ["Top motor", "Second motor"],
-  "link": "connected",
+  "link": "connected", "searching": false,
   "battery": 79, "rssi": -67,
   "maxLevel": 20, "autoConnect": true,
   "base": [10, 10],
@@ -89,6 +89,12 @@ A toy:
 ```
 
 - `link` is `connected`, `lost` or `disconnected`.
+- `searching` is true while the server is trying to reach a toy that is not
+  connected. The web page shows each toy's state as a light: green when connected,
+  yellow while searching or connecting, red when not connected, and blinking red
+  when the link was lost.
+- `battery` is the last percentage the toy reported, so it can be old when the toy
+  is not connected. A mains-powered machine always reports 100.
 - `activity` is `idle`, `playlist` or `run`.
 - `output` is what the toy is being sent now, per motor.
 - `lastReply` is the toy's last answer, so a script can tell a command arrived.

@@ -106,6 +106,7 @@ impl App {
         let tid = id.to_string();
         let handle = tokio::spawn(async move { toy_task(app, tid, want_rx, cmd_rx, lv_rx).await });
         lock(&self.workers).insert(id.to_string(), Worker { want: want_tx, cmd: cmd_tx, levels: lv_tx, handle });
+        lock(&self.core).set_searching(id, want);
     }
 
     /// How long a toy waits before reconnecting after its link drops or a connection attempt fails (5 s unless tests shorten it).
@@ -120,6 +121,7 @@ impl App {
         if let Some(w) = lock(&self.workers).get(id) {
             w.want.send_replace(want);
         }
+        lock(&self.core).set_searching(id, want);
     }
 
     fn emit(&self, name: &'static str, data: Value) {
@@ -363,10 +365,7 @@ impl App {
     pub async fn connect(&self, id: &str) -> Result<Value, ApiError> {
         lock(&self.core).toy(id)?;
         lock(&self.errors).remove(id);
-        {
-            let w = lock(&self.workers);
-            w.get(id).ok_or_else(|| ApiError::not_found("no such toy"))?.want.send_replace(true);
-        }
+        self.set_want(id, true);
         let end = Instant::now() + CONNECT_TIMEOUT + Duration::from_secs(5);
         let auto = lock(&self.store).prefs.toys.iter().any(|t| t.id == id && t.auto_connect);
         // the first attempt often fails on BlueZ ("abort by local") and the next one works, so a few are made before giving up
@@ -389,10 +388,7 @@ impl App {
 
     pub async fn disconnect(&self, id: &str) -> Result<Value, ApiError> {
         lock(&self.core).toy(id)?;
-        {
-            let w = lock(&self.workers);
-            w.get(id).ok_or_else(|| ApiError::not_found("no such toy"))?.want.send_replace(false);
-        }
+        self.set_want(id, false);
         for _ in 0..60 {
             if lock(&self.core).toy(id)?.link == LinkState::Disconnected {
                 break;

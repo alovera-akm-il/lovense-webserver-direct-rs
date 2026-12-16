@@ -282,7 +282,7 @@ function cardHtml(t) {
     : t.mayBeRunning ? `<div class="alert held"><b>${esc(t.name)} may still be running.</b> Its link dropped earlier. Switch it off on the toy if it is.</div>` : '';
   const canConnect = t.link === 'disconnected' || t.link === 'lost';
   return `<section class="rail-sec" data-toy="${esc(t.id)}">
-    <div class="toy-head"><div class="grow"><h3>${esc(t.name)}</h3><p class="fine">${esc(t.modelLabel)} <span class="badge" data-badge></span></p></div>
+    <div class="toy-head"><div class="grow"><h3><span class="led" data-led role="img"></span>${esc(t.name)}</h3><p class="fine">${esc(t.modelLabel)}</p></div>
       <span class="bars" data-bars title="Signal strength"><i style="height:4px"></i><i style="height:7px"></i><i style="height:10px"></i><i style="height:14px"></i></span>
       <button type="button" class="btn btn-sm" data-act="edit">Edit</button></div>
     <div class="battery"><span data-batt-txt>Battery –</span><div class="bar"><i data-batt></i></div></div>
@@ -299,22 +299,36 @@ function renderCards() {
     last.cards = sig;
     $('#toyCards').innerHTML = toys.length ? toys.map(cardHtml).join('') : '<section class="rail-sec"><p class="fine">No toys yet. Switch one on and press “Look for toys”.</p></section>';
   }
-  const seg = toys.map(t => `<button type="button" data-toy="${esc(t.id)}" class="${t.id === S.shown ? 'on' : ''}">${esc(t.name)}</button>`).join('');
+  const seg = toys.map(t => `<button type="button" data-toy="${esc(t.id)}" class="${t.id === S.shown ? 'on' : ''}"><span class="led ${light(t).cls}" role="img" aria-label="${light(t).text}" title="${light(t).text}"></span>${esc(t.name)}${t.battery != null ? ` <span class="seg-batt num">${t.battery}%</span>` : ''}</button>`).join('');
   if (seg !== last.seg) { last.seg = seg; $('#toySeg').innerHTML = seg; }
+}
+/* The status light: green connected, yellow being connected or looked for, red not connected or link lost. */
+function light(t) {
+  if (t.link === 'connected') return { cls: 'green', text: 'Connected' };
+  if (t.link === 'lost') return { cls: 'red lost', text: 'Link lost' };
+  if (t.searching || t.link === 'connecting') return { cls: 'yellow', text: 'Looking for it' };
+  return { cls: 'red', text: 'Not connected' };
+}
+function battery(t) {
+  if (t.battery == null) return 'Battery –';
+  const note = t.model === 'machine' ? ' · mains powered' : t.link === 'connected' ? '' : ' · last seen';
+  return `Battery ${t.battery} %${note}`;
 }
 function bars(rssi) { return rssi == null ? 0 : rssi >= -65 ? 4 : rssi >= -75 ? 3 : rssi >= -85 ? 2 : 1; }
 function updateCards() {
   for (const card of $$('#toyCards [data-toy]')) {
     const t = toy(card.dataset.toy); if (!t) continue;
-    const b = $('[data-badge]', card);
-    b.textContent = { connected: 'Connected', connecting: 'Connecting…', lost: 'Link lost', disconnected: 'Not connected' }[t.link];
-    b.className = 'badge ' + t.link;
+    const led = $('[data-led]', card), st = light(t);
+    led.className = 'led ' + st.cls; led.title = st.text; led.setAttribute('aria-label', st.text);
     const n = bars(t.link === 'connected' ? t.rssi : null), bb = $('[data-bars]', card);
     bb.classList.toggle('weak', n <= 2);
     $$('i', bb).forEach((i, k) => i.classList.toggle('on', k < n));
     bb.title = t.rssi != null && t.link === 'connected' ? `Signal ${t.rssi} dBm` : 'No signal reading';
-    $('[data-batt-txt]', card).textContent = t.battery != null ? `Battery ${t.battery} %` : 'Battery –';
-    $('[data-batt]', card).style.width = (t.battery ?? 0) + '%';
+    $('[data-batt-txt]', card).textContent = battery(t);
+    const fill = $('[data-batt]', card);
+    fill.style.width = (t.battery ?? 0) + '%';
+    fill.classList.toggle('low', t.battery != null && t.battery < 25);
+    fill.closest('.battery').classList.toggle('stale', t.link !== 'connected');
     t.motors.forEach((_, m) => {
       const sl = $(`[data-base="${m}"]`, card);
       if (document.activeElement !== sl && !S.busy.has(t.id)) sl.value = t.base[m];

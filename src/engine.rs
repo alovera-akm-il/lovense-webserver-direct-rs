@@ -97,6 +97,8 @@ pub struct Toy {
     pub max_level: u8,
     /// Saved to be connected again whenever it is found (at start, and after it was off or out of range).
     pub auto_connect: bool,
+    /// A connection is wanted: the program is connecting it, or looking for it.
+    pub searching: bool,
     pub link: LinkState,
     pub battery: Option<u8>,
     pub rssi: Option<i16>,
@@ -152,6 +154,7 @@ fn toy_from(c: &ToyConf) -> Toy {
         address: c.address.clone(),
         max_level: c.max_level.min(LEVEL_MAX),
         auto_connect: c.auto_connect,
+        searching: false,
         link: LinkState::Disconnected,
         battery: None,
         rssi: None,
@@ -276,6 +279,14 @@ impl Core {
         self.toys[i].auto_connect = on;
         self.bump_ws();
         Ok(())
+    }
+
+    pub fn set_searching(&mut self, id: &str, on: bool) {
+        if let Ok(i) = self.idx(id)
+            && self.toys[i].searching != on {
+                self.toys[i].searching = on;
+                self.bump();
+            }
     }
 
     /// The link changed. Returns what to send: a toy that has just connected is always told to stop first.
@@ -840,7 +851,7 @@ impl Core {
         json!({
             "id": t.id, "name": t.name, "model": t.model, "modelLabel": t.model.label(),
             "motors": t.model.motor_names(), "address": t.address,
-            "link": t.link, "battery": t.battery, "rssi": t.rssi, "maxLevel": t.max_level, "autoConnect": t.auto_connect,
+            "link": t.link, "battery": t.battery, "rssi": t.rssi, "maxLevel": t.max_level, "autoConnect": t.auto_connect, "searching": t.searching && t.link != LinkState::Connected,
             "base": t.base,
             // what the toy is being sent; unknown while the link is down
             "output": if t.link == LinkState::Connected { json!(t.sent) } else { Value::Null },
