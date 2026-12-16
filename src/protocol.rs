@@ -35,8 +35,10 @@ pub fn parse_reply(s: &str) -> Reply {
     if s.eq_ignore_ascii_case("ERR") {
         return Reply::Err;
     }
-    if !s.is_empty() && s.len() <= 3 && s.bytes().all(|b| b.is_ascii_digit())
-        && let Ok(n) = s.parse::<u16>() {
+    // while a motor runs, the battery reply carries an "s" (seen on the Mini Sex Machine: `s100;`)
+    let level = s.strip_prefix('s').unwrap_or(s);
+    if !level.is_empty() && level.len() <= 3 && level.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = level.parse::<u16>() {
             return Reply::Battery(n.min(100) as u8);
         }
     let parts: Vec<&str> = s.split(':').collect();
@@ -67,6 +69,8 @@ pub fn model_from_service(uuid: &str) -> Option<Model> {
     match u.get(..8)? {
         "50300001" => Some(Model::Edge),
         "5a300001" => Some(Model::Hush),
+        // "FS", as the Mini Sex Machine advertises it
+        "46530001" => Some(Model::Machine),
         _ => None,
     }
 }
@@ -82,6 +86,8 @@ mod tests {
     fn replies() {
         assert_eq!(parse_reply("OK;"), Reply::Ok);
         assert_eq!(parse_reply("79;"), Reply::Battery(79));
+        assert_eq!(parse_reply("s100;"), Reply::Battery(100), "while a motor runs");
+        assert_eq!(parse_reply("s;"), Reply::Other("s".into()));
         assert_eq!(parse_reply("P:243:AA:BB:CC:DD:EE:FF;"), Reply::DeviceType { code: "P".into(), firmware: "243".into() });
         assert_eq!(parse_reply("Z:331:AABBCCDDEEFF;"), Reply::DeviceType { code: "Z".into(), firmware: "331".into() });
         assert_eq!(parse_reply("FS:12:AABBCCDDEEFF;"), Reply::DeviceType { code: "FS".into(), firmware: "12".into() });
@@ -104,6 +110,7 @@ mod tests {
         assert!(!is_lovense_service(OTA_SERVICE));
         assert_eq!(model_from_service("50300001-0023-4bd4-bbd5-a6920e4c5653"), Some(Model::Edge));
         assert_eq!(model_from_service("5A300001-0023-4bd4-bbd5-a6920e4c5653"), Some(Model::Hush));
+        assert_eq!(model_from_service("46530001-0023-4bd4-bbd5-a6920e4c5653"), Some(Model::Machine));
         assert_eq!(model_from_service("6e400001-b5a3-f393-af3d-91e1d1dbd2d1"), None);
         assert!(!is_lovense_service("0000180f-0000-1000-8000-00805f9b34fb"));
     }

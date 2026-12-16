@@ -10,7 +10,7 @@ Browser <--http/ws--> this program <--Bluetooth (BlueZ, hci0)--> toys
                                  \--Wi-Fi--> ESP32 relay --BLE--> toys     (phase 2)
 ```
 
-Background: [protocol research](protocol-research.md), [Edge 2 test notes](edge2.md). For scripts: [HTTP API](API.md).
+Background: [protocol research](protocol-research.md), [Edge 2 test notes](edge2.md), [Mini Sex Machine test notes](mini-sex-machine.md). For scripts: [HTTP API](API.md).
 
 ## Words used
 
@@ -30,7 +30,7 @@ rounded to 0–20. `base` is per motor, `max` is per toy.
 |---|---|---|---|
 | Edge 2 (`edge`) | Two motors | 20 | `Vibrate1:n;`, `Vibrate2:n;` |
 | Hush 2 (`hush`) | One motor | 20 | `Vibrate:n;` |
-| Mini Sex Machine (`machine`) | Thrust speed | 8, changing at most 2 levels a second | `Vibrate:n;` (from buttplug's code, **not tested**) |
+| Mini Sex Machine (`machine`) | Thrust speed | 8, changing at most 2 levels a second | `Vibrate:n;` ([accepted on a real one](mini-sex-machine.md), movement not observed) |
 
 A pattern can only be added to the playlist of a toy type it lists. A new or
 uploaded pattern never lists the machine: the person ticks it. The rate limit
@@ -317,7 +317,12 @@ Not built yet: the ESP32 relay (phase 2), and the items below.
 2. Whether a stop on startup reaches a toy that lost its link while it was running. Once, a toy kept vibrating on and off after its link was lost, and no stop could reach it.
 3. How often a toy accepts commands. Ten a second is assumed only as an upper
    bound; testing so far wrote at most about once a second.
-4. Whether the Mini Sex Machine really takes `Vibrate:n;` (only from buttplug's code).
+4. How the Mini Sex Machine actually moves at each level. It was tried once: it is
+   model `FS` (firmware 04), advertises `46530001-0023-4bd4-bbd5-a6920e4c5653`,
+   acknowledged `Vibrate:n;` at 4, 8, 12, 16 and 20, and reports its battery as
+   `s100;` while running (it runs on mains power, so it always reads 100). The
+   lowest level that moves it, and whether 20 is its full speed, still have to be
+   watched. See the [test notes](mini-sex-machine.md).
 5. How many toys an ESP32 can hold at once, and its range here.
 
 ## Not in this design yet

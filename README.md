@@ -8,6 +8,7 @@ A webserver for  lovense toys but controlled direcly over bluetooth bypassing lo
 - [`lovensectl.py`: control everything from a terminal or from Python](scripts/README.md)
 - [Design](docs/DESIGN.md), with an interactive mockup: open `mockups/console.html` in a browser
 - [Controlling a Lovense Edge 2 over Bluetooth LE](docs/edge2.md)
+- [Controlling a Lovense Mini Sex Machine over Bluetooth LE](docs/mini-sex-machine.md)
 - [Lovense Bluetooth LE protocol research](docs/protocol-research.md)
 
 ## Running

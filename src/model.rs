@@ -48,7 +48,7 @@ impl Model {
     pub fn ramp(self) -> Option<f32> {
         (self == Model::Machine).then_some(2.0)
     }
-    /// The type for the model code in a `DeviceType;` reply. `FS` (machine) is from buttplug's list, not tested.
+    /// The type for the model code in a `DeviceType;` reply. `FS` is the Mini Sex Machine (docs/mini-sex-machine.md).
     pub fn from_code(c: &str) -> Option<Model> {
         match c {
             "P" => Some(Model::Edge),
