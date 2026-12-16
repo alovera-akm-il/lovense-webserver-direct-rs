@@ -187,6 +187,8 @@ impl App {
                 }
                 Effect::Stop { toy } => {
                     if let Some(x) = w.get(&toy) {
+                        // a level still waiting to be written must not follow the stop
+                        x.levels.send_replace(None);
                         let _ = x.cmd.send(WCmd::Stop(None));
                     }
                 }
@@ -206,6 +208,7 @@ impl App {
         {
             let w = lock(&self.workers);
             let Some(x) = w.get(id) else { return false };
+            x.levels.send_replace(None);
             if x.cmd.send(WCmd::Stop(Some(tx))).is_err() {
                 return false;
             }

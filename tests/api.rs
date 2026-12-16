@@ -418,3 +418,17 @@ async fn a_lost_link_is_retried_even_when_auto_connect_is_off() {
     h.sim.bring_back(EDGE);
     h.until("the toy to be reached again and stopped", 8, || app.toy_json("edger").map(|t| t["link"] == "connected" && t["mayBeRunning"] == false).unwrap_or(false)).await;
 }
+
+#[tokio::test]
+async fn a_level_still_waiting_is_never_written_after_a_stop() {
+    use lovense_webserver_direct::engine::Effect;
+    let h = H::new("stop-race").await;
+    h.connect_both().await;
+    let sim = h.sim.clone();
+    h.until("the stop on connect", 3, || sim.log(EDGE).iter().any(|c| c == "Vibrate:0;")).await;
+    let before = h.sim.log(EDGE).len();
+    // both are queued before the toy's task has a chance to run
+    h.app.dispatch(vec![Effect::Levels { toy: "edger".into(), levels: vec![9, 9] }, Effect::Stop { toy: "edger".into() }]);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(h.sim.levels(EDGE), [0, 0], "{:?}", &h.sim.log(EDGE)[before..]);
+}

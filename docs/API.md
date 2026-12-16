@@ -48,7 +48,8 @@ limits it to this computer; `"wifi"` is the Wi-Fi interface's address only.
   limit. A reply gives the level actually applied, with `"clamped": true` when it
   differs from what was asked.
 - **Stop always works** as far as it can. It never fails because something else
-  is busy, and it tells you, toy by toy, whether it **reached** the toy.
+  is busy, and it tells you, toy by toy, whether it **reached** the toy. A level
+  still waiting to be written when a stop is sent is dropped.
 - **A lost link is an error, not a silent success.** The toy is shown as `lost` with `mayBeRunning: true`, its playlist is paused, and it is reconnected and stopped, never resumed, when it comes back. Commands for a toy that is
   not connected are refused with `link_lost`.
 - **Nothing starts by itself.** Loading a playlist, a session or a pattern, and a

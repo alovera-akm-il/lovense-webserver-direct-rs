@@ -234,6 +234,8 @@ warn when a toy's charge looks too low for the time left.
   vibrating, and to use its button. Stop says so too if it cannot reach a toy.
 - **On reconnect:** send `Vibrate:0;` first. Resume only when the person asks.
 - Stop all toys on shutdown (SIGINT and SIGTERM).
+- A stop discards any level still waiting to be written, so nothing can follow it
+  and restart a toy.
 - A command counts as delivered only when the toy replies (`OK;` or an echo).
 - There is no password, as in the DG-LAB console: the default `bind` is `0.0.0.0`
   (every network interface), so anyone on the network can drive the toys unless a
