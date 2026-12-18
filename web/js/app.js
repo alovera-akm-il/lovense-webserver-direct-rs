@@ -366,7 +366,7 @@ function foldedHtml(toys) {
 }
 function renderCards() {
   const toys = onPage(), folded = S.st.toys.filter(t => t.folded);
-  const sig = toys.map(t => [t.id, t.name, t.model, t.link, t.cap, t.placement, t.mayBeRunning, t.autoConnect, t.watchdog?.state].join('|')).join('#');
+  const sig = toys.map(t => [t.id, t.name, t.model, t.link, t.cap, t.placement, t.mayBeRunning, t.autoConnect, t.resume?.on, t.watchdog?.state].join('|')).join('#');
   if (sig !== last.cards) {
     last.cards = sig;
     $('#toyCards').innerHTML = toys.length ? toys.map(cardHtml).join('')
@@ -631,6 +631,9 @@ function editToy(t) {
       <label class="field"><span class="label">Highest level it may ever be given (0 to 20)</span><input type="number" id="em" min="0" max="20" value="${t.maxLevel}"></label>
       <label class="field"><span class="label">Placement, which may limit it further</span><select id="ep">${placementOptions(t)}</select></label>
       <label class="row"><input type="checkbox" id="ea" ${t.autoConnect ? 'checked' : ''}> <span>Connect it by itself whenever it is switched on and in range, including when this program starts. It is always told to stop first.</span></label>
+      <label class="row"><input type="checkbox" id="er" ${t.resume?.on ? 'checked' : ''}> <span>If its Bluetooth link drops while its playlist is playing and comes back in time, carry on with the playlist by itself. It is always told to stop first, then climbs back from nothing. Never after a Backoff, Defer or Cooldown, a Stop, or a timed run.</span></label>
+      <label class="field"><span class="label">Carry on only if the link is back within (seconds, 1 to 3600)</span><input type="number" id="erw" min="1" max="3600" value="${t.resume?.withinSecs ?? 60}"></label>
+      <label class="field"><span class="label">Climb back over (seconds, 0 to 120)</span><input type="number" id="err" min="0" max="120" value="${t.resume?.rampSecs ?? 5}"></label>
       <p class="fine">${esc(t.modelLabel)}. Address ${esc(t.address)}. Saved, so it is remembered next time.</p>
       <button type="button" class="btn" data-act="forget" style="justify-self:start">Forget this toy</button>
     </div><div class="dlg-foot"><button type="button" class="btn" data-r="0">Cancel</button><button class="btn btn-ink" value="ok">Save</button></div></form>`);
@@ -641,7 +644,7 @@ function editToy(t) {
     }
   };
   d.querySelector('form').onsubmit = async () => {
-    const body = { name: $('#en').value, maxLevel: +$('#em').value, autoConnect: $('#ea').checked };
+    const body = { name: $('#en').value, maxLevel: +$('#em').value, autoConnect: $('#ea').checked, resume: { on: $('#er').checked, withinSecs: +$('#erw').value, rampSecs: +$('#err').value } };
     if ($('#ep').value !== (t.placement || '')) body.placement = $('#ep').value;
     await run(() => api('PATCH', `/toys/${t.id}`, body), 'Saved.');
   };

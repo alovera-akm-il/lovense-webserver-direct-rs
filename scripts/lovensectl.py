@@ -362,8 +362,9 @@ class Client:
     def forget(self, toy_id):
         return self.request("DELETE", "/toys/%s" % self._seg(toy_id))
 
-    def patch_toy(self, toy_id, name=None, max_level=None, auto_connect=None, placement=None):
-        """Renames a toy, changes its highest level, or sets whether it is connected by itself whenever it is found."""
+    def patch_toy(self, toy_id, name=None, max_level=None, auto_connect=None, placement=None, resume=None):
+        """Renames a toy, changes its highest level, sets whether it is connected by itself whenever it is found, or what it
+        does when its link comes back after dropping (`resume`: a dict with any of on, withinSecs and rampSecs)."""
         body = {}
         if name is not None:
             body["name"] = name
@@ -373,6 +374,8 @@ class Client:
             body["autoConnect"] = bool(auto_connect)
         if placement is not None:
             body["placement"] = placement  # "" for none
+        if resume is not None:
+            body["resume"] = resume
         return self.request("PATCH", "/toys/%s" % self._seg(toy_id), body=body)
 
     # ---- placements
@@ -703,7 +706,8 @@ def toy_summary(t):
     return "%s\n    %s  base %s  sending %s%s%s" % (
         head, act, ",".join(map(str, t.get("base", []))) or "-", ",".join(map(str, out)) if out else "-", where,
         ("" if t.get("autoConnect", True) else "  (not connected by itself)")
-        + ("\n    placement %s, up to level %s" % (t["placement"], t.get("cap")) if t.get("placement") else ""))
+        + ("\n    placement %s, up to level %s" % (t["placement"], t.get("cap")) if t.get("placement") else "")
+        + ("\n    carries on by itself after a dropped link (within %d s)" % t["resume"]["withinSecs"] if t.get("resume", {}).get("on") else ""))
 
 
 def warning_text(w):
@@ -897,6 +901,36 @@ def cmd_auto(c):
     c.confirm(tid, lambda x: x.get("autoConnect") == on, "the setting")
     c.out.data(t)
     c.out.line("%s %s" % (t["name"], "will be connected by itself whenever it is on and in range (and at start)" if on else "will only be connected when you ask. A link that is lost is still retried"))
+
+
+def resume_text(r):
+    if not r.get("on"):
+        return "stays stopped when its link comes back after a drop"
+    return "carries on with its playlist when its link comes back within %d s of a drop (told to stop first, then climbs back over %d s)" % (r["withinSecs"], r["rampSecs"])
+
+
+def cmd_resume(c):
+    tid = c.toy(c.args.toy)
+    a = c.args
+    if a.state is None and a.within is None and a.ramp is None:
+        t = c.api.toy(tid)
+        c.out.data(t)
+        c.out.line("%s %s" % (t["name"], resume_text(t["resume"])))
+        return
+    patch = {}
+    if a.state is not None:
+        patch["on"] = a.state == "on"
+    if a.within is not None:
+        patch["withinSecs"] = a.within
+    if a.ramp is not None:
+        patch["rampSecs"] = a.ramp
+    if a.state == "on" and not a.yes:
+        raise Refused("this lets a toy start again by itself after its link drops, with nobody pressing anything. It never does after "
+                      "a Backoff, Defer or Cooldown, a Stop or a timed run, and always climbs back from nothing. Add --yes if you mean it.")
+    t = c.api.patch_toy(tid, resume=patch)
+    c.confirm(tid, lambda x: all(x["resume"].get(k) == v for k, v in patch.items()), "the setting")
+    c.out.data(t)
+    c.out.line("%s %s" % (t["name"], resume_text(t["resume"])))
 
 
 def cmd_max(c):
@@ -1482,6 +1516,9 @@ def build_parser():
     cmd("forget", cmd_forget, "forget a toy (it must be disconnected)", toy)
     cmd("rename", cmd_rename, "rename a toy", toy, A("name"))
     cmd("auto", cmd_auto, "whether a saved toy is connected by itself whenever it is found (on or off; no value shows it)", toy, A("state", nargs="?", choices=["on", "off"]))
+    cmd("resume", cmd_resume, "whether a toy carries on with its playlist by itself when its link comes back after a drop (on needs --yes; no value shows it)",
+        toy, A("state", nargs="?", choices=["on", "off"]), A("--within", type=int, help="carry on only if the link is back within this many seconds (1 to 3600)"),
+        A("--ramp", type=int, help="climb back from nothing over this many seconds (0 to 120)"))
     cmd("max", cmd_max, "set the highest level a toy will ever be sent", toy, A("level", type=int))
 
     cmd("placements", cmd_placements, "the placements and their highest levels; add, change or remove one",

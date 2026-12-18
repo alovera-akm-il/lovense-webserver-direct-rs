@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    config::ToyConf,
+    config::{Resume, ToyConf},
     hold::{self, Hold, HoldKind, HoldSettings, Step},
     model::*,
     placement::Placements,
@@ -106,6 +106,12 @@ pub struct Toy {
     pub limit: Option<u8>,
     /// Saved to be connected again whenever it is found (at start, and after it was off or out of range).
     pub auto_connect: bool,
+    /// What it does when its link comes back after dropping while it was playing.
+    pub resume: Resume,
+    /// Its link dropped while its playlist was playing and nothing since has ruled out carrying on when it is back.
+    resume_armed: bool,
+    /// Seconds since it carried on by itself, while it climbs back to its level.
+    resume_ramp: Option<f64>,
     /// A connection is wanted: the program is connecting it, or looking for it.
     pub searching: bool,
     pub link: LinkState,
@@ -287,6 +293,9 @@ fn toy_from(c: &ToyConf) -> Toy {
         // held at 0 until the placements have been given to the engine
         limit: c.placement.as_ref().map(|_| 0),
         auto_connect: c.auto_connect,
+        resume: c.resume,
+        resume_armed: false,
+        resume_ramp: None,
         searching: false,
         link: LinkState::Disconnected,
         battery: None,
@@ -462,6 +471,20 @@ impl Core {
         t.out_f.iter_mut().for_each(|v| *v = v.min(cap as f32));
     }
 
+    /// Sets what a toy does when its link comes back. Turning it off also drops a resume that is waiting for the link.
+    pub fn set_resume(&mut self, id: &str, r: Resume) -> Result<(), EngineError> {
+        let i = self.idx(id)?;
+        let t = &mut self.toys[i];
+        t.resume = r;
+        if !r.on {
+            t.resume_armed = false;
+            t.resume_ramp = None;
+        }
+        self.bump();
+        self.bump_ws();
+        Ok(())
+    }
+
     pub fn set_auto_connect(&mut self, id: &str, on: bool) -> Result<(), EngineError> {
         let i = self.idx(id)?;
         self.toys[i].auto_connect = on;
@@ -489,22 +512,46 @@ impl Core {
         t.link = state;
         match state {
             LinkState::Connected => {
+                let away = t.offline;
                 t.offline = 0.0;
                 t.lost_going = false;
                 // a toy that went quiet is only known to be back when it answers, not when it connects
                 if t.wd_stage == 0 {
                     t.silent = 0.0;
                 }
-                // never resume by itself: whatever it was doing, it starts stopped
-                t.pl.status = Status::Stopped;
-                t.pl.pos = 0.0;
+                // Carries on only if this toy is set to, its playlist was playing when the link dropped, the link is back in
+                // time, nothing was pressed or held since, and it has been answering. Otherwise it starts stopped.
+                let carry_on = std::mem::take(&mut t.resume_armed)
+                    && t.resume.on
+                    && away <= t.resume.within_secs as f64
+                    && t.wd_stage == 0
+                    && t.hold.is_none()
+                    && t.pl.status == Status::Paused
+                    && !t.pl.items.is_empty();
+                if !carry_on {
+                    t.pl.status = Status::Stopped;
+                    t.pl.pos = 0.0;
+                }
                 t.run = None;
                 t.hold_stop();
                 t.out_f = vec![0.0; t.base.len()];
                 t.sent = vec![0; t.base.len()];
+                t.resume_ramp = None;
+                // the stop goes first: whatever it was doing, it is told to stop before anything else is written
                 fx.push(Effect::Stop { toy: t.id.clone() });
+                if carry_on {
+                    t.pl.status = Status::Playing;
+                    t.resume_ramp = Some(0.0);
+                    let (name, tid, ramp) = (t.name.clone(), t.id.clone(), t.resume.ramp_secs);
+                    self.notice("info", Some(&tid), "resumed", format!("{name} came back after {:.0} s and carries on with its playlist, climbing back over {ramp} s.", away.max(0.0)));
+                }
             }
             LinkState::Lost => {
+                // only a link that was up can be carried on from; one that fails again while being retried keeps what it had
+                if old == LinkState::Connected {
+                    t.resume_armed = t.resume.on && t.pl.status == Status::Playing && t.run.is_none() && t.hold.is_none() && !t.at_base && t.wd_stage == 0;
+                }
+                t.resume_ramp = None;
                 let was_going = old == LinkState::Connected && (t.pl.status == Status::Playing || t.run.is_some() || t.sent.iter().any(|&l| l > 0));
                 if t.pl.status == Status::Playing {
                     t.pl.status = Status::Paused;
@@ -520,6 +567,8 @@ impl Core {
                 self.notice("warn", Some(&tid), "link_lost", format!("{name} lost its Bluetooth link. It may still be running; switch it off on the toy."));
             }
             LinkState::Disconnected => {
+                t.resume_armed = false;
+                t.resume_ramp = None;
                 if t.pl.status == Status::Playing {
                     t.pl.status = Status::Paused;
                 }
@@ -911,6 +960,13 @@ impl Core {
             }
             None => (0..self.toys.len()).filter(|&i| self.toys[i].link == LinkState::Connected).collect(),
         };
+        // a hold pressed for every toy cannot reach one whose link is down; that toy must not carry on at full level
+        // when it comes back while the others are held
+        if id.is_none() {
+            for t in self.toys.iter_mut().filter(|t| t.link != LinkState::Connected) {
+                t.resume_armed = false;
+            }
+        }
         if which.is_empty() {
             return Err(EngineError::Empty("no toy is connected".into()));
         }
@@ -1182,8 +1238,15 @@ impl Core {
             }
 
             // work out the level for each motor
-            let target = self.target(ti);
+            let mut target = self.target(ti);
             let t = &mut self.toys[ti];
+            // after carrying on by itself the toy climbs back from nothing
+            if let Some(e) = t.resume_ramp {
+                let total = t.resume.ramp_secs as f64;
+                let k = if total > 0.0 { (e / total).min(1.0) } else { 1.0 };
+                target.iter_mut().for_each(|v| *v *= k as f32);
+                t.resume_ramp = if k >= 1.0 || t.pl.status != Status::Playing { None } else { Some(e + dt) };
+            }
             let ramp = t.model.ramp();
             for (m, tg) in target.iter().enumerate() {
                 t.out_f[m] = match ramp {
@@ -1348,7 +1411,7 @@ impl Core {
         json!({
             "id": t.id, "name": t.name, "model": t.model, "modelLabel": t.model.label(),
             "motors": t.model.motor_names(), "address": t.address,
-            "link": t.link, "battery": t.battery, "rssi": t.rssi, "maxLevel": t.max_level, "placement": t.placement, "placementLimit": t.limit, "cap": t.cap(), "autoConnect": t.auto_connect, "searching": t.searching && t.link != LinkState::Connected,
+            "link": t.link, "battery": t.battery, "rssi": t.rssi, "maxLevel": t.max_level, "placement": t.placement, "placementLimit": t.limit, "cap": t.cap(), "autoConnect": t.auto_connect, "resume": t.resume, "searching": t.searching && t.link != LinkState::Connected,
             "base": t.base,
             "hold": self.hold_json(t), "atBase": t.at_base, "deferTo": self.defer_to(t),
             // what the toy is being sent; unknown while the link is down
@@ -1494,7 +1557,7 @@ mod tests {
     use crate::defaults;
 
     fn conf(id: &str, model: Model) -> ToyConf {
-        ToyConf { id: id.into(), name: id.to_uppercase(), model, max_level: model.default_max(), link: "local".into(), address: format!("addr-{id}"), auto_connect: true, placement: None }
+        ToyConf { id: id.into(), name: id.to_uppercase(), model, max_level: model.default_max(), link: "local".into(), address: format!("addr-{id}"), auto_connect: true, placement: None, resume: Default::default() }
     }
 
     fn core(toys: &[(&str, Model)]) -> Core {
@@ -1846,3 +1909,7 @@ mod offline_tests;
 #[cfg(test)]
 #[path = "engine_watchdog_tests.rs"]
 mod watchdog_tests;
+
+#[cfg(test)]
+#[path = "engine_resume_tests.rs"]
+mod resume_tests;

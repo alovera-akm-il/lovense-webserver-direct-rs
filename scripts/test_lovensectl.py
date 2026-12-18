@@ -639,6 +639,23 @@ class CommandLine(WithServer):
         self.assertEqual(self.api.toy("hush2-17")["link"], "connected")
         self.api.stop_all()
 
+    def test_resume_is_set_for_each_toy_and_turning_it_on_needs_yes(self):
+        self.assertFalse(self.api.toy("edger")["resume"]["on"])
+        code, out, _ = self.cli("resume", "edger")
+        self.assertIn("stays stopped", out)
+        self.assertEqual(self.cli("resume", "edger", "on")[0], L.EXIT_USAGE, "it loosens a safety rule")
+        self.assertFalse(self.api.toy("edger")["resume"]["on"])
+        code, out, _ = self.cli("resume", "edger", "on", "--within", "30", "--ramp", "2", "--yes")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.api.toy("edger")["resume"], {"on": True, "withinSecs": 30, "rampSecs": 2})
+        self.assertIn("within 30 s", self.cli("status")[1])
+        self.assertFalse(self.api.toy("hush2-17")["resume"]["on"], "the other toy is not changed")
+        self.assertEqual(self.cli("resume", "edger", "--ramp", "9")[0], 0, "a number alone needs no --yes")
+        self.assertEqual(self.api.toy("edger")["resume"]["rampSecs"], 9)
+        self.assertNotEqual(self.cli("resume", "edger", "--within", "0")[0], 0)
+        self.assertEqual(self.cli("resume", "edger", "off")[0], 0)
+        self.assertFalse(self.api.toy("edger")["resume"]["on"])
+
     def test_auto_command(self):
         code, out, _ = self.cli("auto", "edger")
         self.assertIn("connected by itself", out)

@@ -83,6 +83,7 @@ A toy:
   "link": "connected", "searching": false,
   "battery": 79, "rssi": -67,
   "maxLevel": 20, "autoConnect": true,
+  "resume": { "on": false, "withinSecs": 60, "rampSecs": 5 },
   "placement": null, "placementLimit": null, "cap": 20,
   "base": [10, 10],
   "output": [4, 3],
@@ -201,7 +202,9 @@ and neither is a hold that ran its time out. One line per toy:
 ```
 
 `event` is `backoff`, `defer` or `cooldown` for a press and `backoff_ended`,
-`defer_ended` or `cooldown_ended` for an early end. A hold does not change the
+`defer_ended` or `cooldown_ended` for an early end. A toy that carried on by itself
+after a dropped link is written as `resumed`, with `toy` and a `message` and none
+of the level fields. A hold does not change the
 base, so `base` is given once; `levelBefore` and `levelAfter` are what the toy was
 being sent just before and just after. A write that fails is logged once and
 never holds up a toy.
@@ -240,7 +243,7 @@ Stop has been through.
 | `PUT /toys/{id}/base` `{"levels": [8, 5]}` | Sets base levels, which playlists add their offsets to |
 | `POST /toys/{id}/stop` | Stops this toy: ends a run, stops its playlist, sets base levels to 0 |
 | `POST /stop` | Does that to every toy |
-| `PATCH /toys/{id}` `{"name": "...", "maxLevel": 12, "autoConnect": false}` | Renames, lowers or raises the limit, or sets whether the toy is connected by itself (see [Saved toys](#saved-toys)). Any of the three |
+| `PATCH /toys/{id}` `{"name": "...", "maxLevel": 12, "autoConnect": false, "resume": {"on": true}}` | Renames, lowers or raises the limit, sets whether the toy is connected by itself (see [Saved toys](#saved-toys)), or sets whether it carries on after a dropped link (see [Carrying on after a dropped link](#carrying-on-after-a-dropped-link)). Any of the three |
 
 Reply to `run` and `base`:
 
@@ -289,6 +292,35 @@ limit and Bluetooth address, so it is there next time without scanning again
 - **A link that was lost is always retried**, whatever `autoConnect` says, until the
   toy is disconnected on purpose: the toy may still be running.
 - `POST /toys/{id}/disconnect` lasts until the program restarts.
+
+### Carrying on after a dropped link
+
+By default a toy whose link drops comes back **stopped**, whatever it was doing.
+Each toy can be set to carry on instead, in `PATCH /toys/{id}` as
+`"resume": {"on": true, "withinSecs": 60, "rampSecs": 5}` (any of the three; what
+is left out stays as it was). It is off unless asked for, is saved with the toy,
+and is the toy's own: it is not a setting of the program. `withinSecs` is 1 to
+3600 and `rampSecs` is 0 to 120; a value outside them is refused and nothing is
+changed.
+
+When the link comes back, **the toy is told to stop first**, as always. Then, if
+every one of these holds, its playlist plays again from where it was, with the
+level climbing from nothing over `rampSecs`:
+
+- it was set to carry on when the link dropped, and its **playlist was playing**
+  then (a timed `run` is not picked up);
+- the link is back within `withinSecs` of dropping (a later link starts it
+  stopped, as does a toy that someone disconnected on purpose);
+- **no Backoff, Defer or Cooldown** was in effect when it dropped, and none was
+  pressed for every toy while it was away (it would otherwise come back at full
+  level among toys that are held);
+- nobody pressed Stop while it was away, and the watchdog had not already found it
+  silent (a toy that went quiet with its link up is reconnected, and stays stopped).
+
+The program says so when it happens (a `resumed` notice, and a line in the
+program's log), and the event record gets a `resumed` line. Turning the setting
+off while the link is down cancels it for that drop; turning it on while the link
+is down does not apply to that drop.
 
 ## Playlists
 

@@ -105,6 +105,63 @@ async fn connecting_stops_the_toy_first_and_reads_the_battery() {
 }
 
 #[tokio::test]
+async fn a_toy_set_to_carry_on_does_so_when_its_link_comes_back_and_the_others_do_not() {
+    let h = H::new("resume").await;
+    h.connect_both().await;
+    let events = h.root.join("audit").join("events.jsonl");
+    h.app.set_event_log(Some(events.clone()));
+    assert_eq!(h.get("/toys/edger").await["resume"], json!({"on": false, "withinSecs": 60, "rampSecs": 5}), "off unless asked for");
+    // only what is sent changes
+    let t = h.ok(Method::PATCH, "/toys/edger", Some(json!({"resume": {"on": true, "rampSecs": 1}}))).await;
+    assert_eq!(t["resume"], json!({"on": true, "withinSecs": 60, "rampSecs": 1}));
+    let prefs: Value = serde_json::from_str(&std::fs::read_to_string(h.root.join("preferences.json")).unwrap()).unwrap();
+    assert_eq!(prefs["toys"][0]["resume"]["on"], true, "it is kept for the next start");
+    assert!(prefs["toys"][1].get("resume").is_none(), "a toy left as it was has nothing written");
+    assert_eq!(h.get("/toys/hush2-17").await["resume"]["on"], false);
+
+    for id in ["edger", "hush2-17"] {
+        h.ok(Method::PUT, &format!("/toys/{id}/playlist"), Some(json!({"items": [{"pat": "steady", "dur": 60}]}))).await;
+        h.ok(Method::PUT, &format!("/toys/{id}/base"), Some(json!({"levels": 10}))).await;
+        h.ok(Method::POST, &format!("/toys/{id}/playlist/play"), None).await;
+    }
+    let sim = h.sim.clone();
+    h.until("both playing", 3, || sim.levels(EDGE) == [7, 7] && sim.levels(HUSH) == [7]).await;
+
+    h.sim.drop_link(EDGE);
+    h.sim.drop_link(HUSH);
+    let app = h.app.clone();
+    h.until("both lost", 3, || ["edger", "hush2-17"].iter().all(|id| app.toy_json(id).map(|t| t["link"] == "lost").unwrap_or(false))).await;
+    h.sim.bring_back(EDGE);
+    h.sim.bring_back(HUSH);
+    // the Edge is told to stop first, then climbs back; the Hush is stopped and stays so
+    h.until("both reconnected", 6, || ["edger", "hush2-17"].iter().all(|id| app.toy_json(id).map(|t| t["link"] == "connected").unwrap_or(false))).await;
+    h.until("the Edge to play again", 6, || sim.levels(EDGE) == [7, 7]).await;
+    assert!(sim.log(EDGE).iter().any(|c| c == "Vibrate:0;"), "it was told to stop on the way");
+    assert_eq!(h.get("/toys/edger").await["playlist"]["status"], "playing");
+    assert_eq!(h.get("/toys/edger").await["mayBeRunning"], false);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(h.sim.levels(HUSH), [0], "the toy that is not set to stays stopped");
+    assert_ne!(h.get("/toys/hush2-17").await["playlist"]["status"], "playing");
+    // the audit is told that a toy started again by itself, and which
+    let lines: Vec<Value> = std::fs::read_to_string(&events).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let seen: Vec<(String, String)> = lines.iter().map(|l| (l["event"].as_str().unwrap().into(), l["toy"].as_str().unwrap().into())).collect();
+    assert_eq!(seen, [("resumed".into(), "edger".into())]);
+}
+
+#[tokio::test]
+async fn the_resume_setting_is_kept_in_range_and_a_refusal_changes_nothing() {
+    let h = H::new("resumerange").await;
+    for bad in [json!({"withinSecs": 0}), json!({"withinSecs": 3601}), json!({"rampSecs": 121})] {
+        let e = h.fails(Method::PATCH, "/toys/edger", Some(json!({"name": "Renamed", "resume": bad})), StatusCode::UNPROCESSABLE_ENTITY, "invalid").await;
+        assert!(e["error"]["message"].as_str().unwrap_or("").contains("resume."), "{e}");
+    }
+    assert_eq!(h.get("/toys/edger").await["name"], "Edger", "the rename that came with it was not applied");
+    h.fails(Method::PATCH, "/toys/edger", Some(json!({"resume": {"on": "yes"}})), StatusCode::BAD_REQUEST, "bad_request").await;
+    let t = h.ok(Method::PATCH, "/toys/edger", Some(json!({"resume": {"on": true, "withinSecs": 3600, "rampSecs": 0}}))).await;
+    assert_eq!(t["resume"], json!({"on": true, "withinSecs": 3600, "rampSecs": 0}));
+}
+
+#[tokio::test]
 async fn run_sets_levels_clamps_and_stops_by_itself() {
     let h = H::new("run").await;
     h.connect_both().await;

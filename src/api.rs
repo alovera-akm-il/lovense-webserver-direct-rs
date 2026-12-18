@@ -198,9 +198,10 @@ struct PatchToy {
     max_level: Option<u8>,
     auto_connect: Option<bool>,
     placement: Option<String>,
+    resume: Option<crate::app::ResumePatch>,
 }
 async fn patch_toy(State(app): S, Path(id): Path<String>, J(b): J<PatchToy>) -> R {
-    Ok(Json(app.patch_toy(&id, b.name, b.max_level, b.auto_connect, b.placement)?))
+    Ok(Json(app.patch_toy(&id, b.name, b.max_level, b.auto_connect, b.placement, b.resume)?))
 }
 async fn forget_toy(State(app): S, Path(id): Path<String>) -> R {
     Ok(Json(app.forget_toy(&id)?))

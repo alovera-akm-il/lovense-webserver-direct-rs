@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use super::*;
 
 fn core() -> Core {
-    let toys = [("e", Model::Edge), ("h", Model::Hush)].map(|(id, model)| ToyConf { id: id.into(), name: id.to_uppercase(), model, max_level: 20, link: "local".into(), address: format!("addr-{id}"), auto_connect: true, placement: None });
+    let toys = [("e", Model::Edge), ("h", Model::Hush)].map(|(id, model)| ToyConf { id: id.into(), name: id.to_uppercase(), model, max_level: 20, link: "local".into(), address: format!("addr-{id}"), auto_connect: true, placement: None, resume: Default::default() });
     let mut c = Core::new(&toys, 1);
     let wf = Waveform { version: 1, name: "Flat".into(), samples: vec![100; 40] };
     let pat = Pattern { version: 1, name: "Steady".into(), toys: vec![Model::Edge, Model::Hush], tracks: vec![Track { wf: "flat".into(), speed: 1.0, scale: 100.0 }] };

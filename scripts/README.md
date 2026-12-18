@@ -146,6 +146,7 @@ Options for every command, before or after it:
 | `forget TOY` | Removes a toy from the list (it must be disconnected) |
 | `rename TOY NAME` | Renames it |
 | `auto TOY [on\|off]` | Whether a saved toy is connected by itself whenever it is found (at start, and when it is switched on later). With no value, shows the setting. On by default |
+| `resume TOY [on\|off] [--within SECS] [--ramp SECS]` | Whether that toy carries on with its playlist by itself when its link comes back after dropping while it was playing (off by default; `on` needs `--yes`). It is told to stop first, climbs back from nothing over `--ramp` seconds (0 to 120, default 5), and only does so if the link is back within `--within` seconds (1 to 3600, default 60). Never after a Backoff, Defer or Cooldown, a Stop or a timed run. With no value, shows the setting |
 | `max TOY LEVEL` | The highest level that toy will ever be sent |
 | `placements` | The placements, their highest levels and which toys are there |
 | `placements NAME LIMIT` | Adds or changes a placement (a level from 0 to 20); `none` as the limit removes it, if no toy uses it |

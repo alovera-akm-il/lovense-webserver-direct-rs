@@ -18,7 +18,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     awake::Awake,
-    config::{Entry, ToyConf},
+    config::{Entry, Resume, ToyConf},
     engine::{Core, Effect, Jump, LinkState},
     error::ApiError,
     hold::{HoldKind, HoldSettings},
@@ -29,6 +29,37 @@ use crate::{
     store::{Kind, Store},
     upload,
 };
+
+/// What a PATCH on a toy may change about carrying on after a dropped link; what it leaves out stays as it is.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumePatch {
+    pub on: Option<bool>,
+    pub within_secs: Option<u32>,
+    pub ramp_secs: Option<u32>,
+}
+
+impl ResumePatch {
+    /// The setting after this change, or why it is refused.
+    pub fn applied_to(&self, mut r: Resume) -> Result<Resume, ApiError> {
+        if let Some(v) = self.on {
+            r.on = v;
+        }
+        if let Some(v) = self.within_secs {
+            if !(1..=Resume::WITHIN_MAX).contains(&v) {
+                return Err(ApiError::invalid(format!("resume.withinSecs is 1 to {}", Resume::WITHIN_MAX)));
+            }
+            r.within_secs = v;
+        }
+        if let Some(v) = self.ramp_secs {
+            if v > Resume::RAMP_MAX {
+                return Err(ApiError::invalid(format!("resume.rampSecs is 0 to {}", Resume::RAMP_MAX)));
+            }
+            r.ramp_secs = v;
+        }
+        Ok(r)
+    }
+}
 
 /// A message for the event stream.
 #[derive(Clone, Debug)]
@@ -169,6 +200,10 @@ impl App {
                 match n.level {
                     "warn" => warn!("{}", n.message),
                     _ => info!("{}", n.message),
+                }
+                // a toy that started again by itself is part of what was asked of the toys, so the audit gets it too
+                if n.code == "resumed" {
+                    self.audit.record("resumed", json!({"toy": n.toy, "message": n.message}));
                 }
                 self.emit("notice", json!(n));
             }
@@ -378,7 +413,7 @@ impl App {
                 id = format!("{base}-{n}");
                 n += 1;
             }
-            let conf = ToyConf { id, name: name.into(), model, max_level: model.default_max(), link: "local".into(), address, auto_connect: true, placement: None };
+            let conf = ToyConf { id, name: name.into(), model, max_level: model.default_max(), link: "local".into(), address, auto_connect: true, placement: None, resume: Default::default() };
             s.prefs.toys.push(conf.clone());
             s.save_prefs().map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
             conf
@@ -388,7 +423,7 @@ impl App {
         self.toy_json(&conf.id)
     }
 
-    pub fn patch_toy(&self, id: &str, name: Option<String>, max_level: Option<u8>, auto_connect: Option<bool>, placement: Option<String>) -> Result<Value, ApiError> {
+    pub fn patch_toy(&self, id: &str, name: Option<String>, max_level: Option<u8>, auto_connect: Option<bool>, placement: Option<String>, resume: Option<ResumePatch>) -> Result<Value, ApiError> {
         if let Some(n) = &name
             && (n.trim().is_empty() || n.chars().count() > 40 || n.chars().any(char::is_control)) {
                 return Err(ApiError::invalid("a toy's name is 1 to 40 characters"));
@@ -397,6 +432,11 @@ impl App {
             return Err(ApiError::invalid("maxLevel is 0 to 20"));
         }
         let was_auto = lock(&self.core).toy(id)?.auto_connect;
+        // checked before anything is changed, so that a refusal changes nothing
+        let resume = match resume {
+            Some(r) => Some(r.applied_to(lock(&self.core).toy(id)?.resume)?),
+            None => None,
+        };
         // first, as it is the change that can be refused; an empty name means no placement
         if let Some(p) = placement {
             lock(&self.core).set_placement(id, Some(p).filter(|p| !p.is_empty()))?;
@@ -405,10 +445,14 @@ impl App {
         if let Some(on) = auto_connect {
             lock(&self.core).set_auto_connect(id, on)?;
         }
+        if let Some(r) = resume {
+            lock(&self.core).set_resume(id, r)?;
+            info!("{id}: carrying on after a dropped link is {} (back within {} s, climbing over {} s)", if r.on { "on" } else { "off" }, r.within_secs, r.ramp_secs);
+        }
         let t = {
             let c = lock(&self.core);
             let t = c.toy(id)?;
-            (t.name.clone(), t.max_level, t.auto_connect, t.link, t.placement.clone())
+            (t.name.clone(), t.max_level, t.auto_connect, t.link, t.placement.clone(), t.resume)
         };
         let mut s = lock(&self.store);
         if let Some(x) = s.prefs.toys.iter_mut().find(|x| x.id == id) {
@@ -416,6 +460,7 @@ impl App {
             x.max_level = t.1;
             x.auto_connect = t.2;
             x.placement = t.4;
+            x.resume = t.5;
         }
         s.save_prefs().map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
         drop(s);

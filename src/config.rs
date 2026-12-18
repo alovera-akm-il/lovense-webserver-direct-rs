@@ -71,6 +71,34 @@ pub struct ToyConf {
     /// Where the toy is being used: a name in `placements.json`, whose limit caps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<String>,
+    /// Whether it carries on by itself when its link comes back after dropping while it was playing. Off unless asked for.
+    #[serde(default, skip_serializing_if = "Resume::is_default")]
+    pub resume: Resume,
+}
+
+/// What one toy does when its link drops while its playlist is playing and then comes back.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Resume {
+    pub on: bool,
+    /// It only carries on if the link is back within this many seconds; later, it stays stopped.
+    pub within_secs: u32,
+    /// Seconds it takes to climb from nothing back to the level it was playing at.
+    pub ramp_secs: u32,
+}
+
+impl Default for Resume {
+    fn default() -> Self {
+        Resume { on: false, within_secs: 60, ramp_secs: 5 }
+    }
+}
+
+impl Resume {
+    pub const WITHIN_MAX: u32 = 3600;
+    pub const RAMP_MAX: u32 = 120;
+    pub fn is_default(&self) -> bool {
+        *self == Resume::default()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

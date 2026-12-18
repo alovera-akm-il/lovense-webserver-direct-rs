@@ -245,7 +245,7 @@ them. For phase 1:
 - **No sleep (`keepAwake`, default on):** while any toy is playing, the program
   holds a sleep inhibitor lock from logind (`org.freedesktop.login1`, "sleep",
   "block"), and releases it when everything stops. The screen may still lock.
-- Starting the program never starts a toy, and toys that reconnect stay stopped.
+- Starting the program never starts a toy, and toys that reconnect stay stopped, unless that toy was set to carry on and its link only dropped.
 
 Phase 2's relay watchdog closes this gap: it stops the toys when the server goes
 quiet.
@@ -260,7 +260,15 @@ warn when a toy's charge looks too low for the time left.
 - The server clamps every level. The page is never trusted.
 - **Lost link:** the toy's playlist pauses and the page says the toy may still be
   vibrating, and to use its button. Stop says so too if it cannot reach a toy.
-- **On reconnect:** send `Vibrate:0;` first. Resume only when the person asks.
+- **On reconnect:** send `Vibrate:0;` first. Resume only when the person asks, or
+  when that toy has been set to carry on (`resume`, off by default, a setting of
+  each toy and not of the program). Then its playlist, if it was playing when the
+  link dropped, plays again from where it was, climbing back from nothing, but only
+  if the link is back within `withinSecs`, and never after a Backoff, Defer or
+  Cooldown (in effect when it dropped, or pressed for every toy while it was away),
+  a Stop, a timed `run`, a disconnect on purpose, or a watchdog reconnect. The stop
+  is still sent first and nothing is written until it has gone. It is logged, shown
+  as a notice and written to the event record as `resumed`.
 - Stop all toys on shutdown (SIGINT and SIGTERM).
 - A stop discards any level still waiting to be written, so nothing can follow it
   and restart a toy.
@@ -298,6 +306,7 @@ warn when a toy's charge looks too low for the time left.
   Defer or Cooldown pressed, or ended early, is appended as one JSON line to
   `log.eventsFile` (`~/.denial/lovense-events.jsonl`), in the shape of the other
   files there, so that the compliance audit can read what was asked of the toys.
+  A toy that carried on by itself after a dropped link is written too (`resumed`).
   It is never rotated or trimmed. It is off with `--sim`, so that a trial run
   cannot put made-up events in a real audit.
 
