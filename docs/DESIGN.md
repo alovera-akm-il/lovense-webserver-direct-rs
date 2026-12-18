@@ -318,6 +318,7 @@ warn when a toy's charge looks too low for the time left.
 | `src/awake.rs` | The sleep inhibitor, held while a toy plays |
 | `src/api.rs`, `src/error.rs` | The HTTP API and its event stream ([API.md](API.md)); the one error shape |
 | `src/logging.rs`, `src/net.rs` | Rotating logs (from the DG-LAB console); finding the Wi-Fi address |
+| `scripts/coyote_bridge.py` | Copies a Backoff, Defer or Cooldown pressed on the Coyote console to the toys |
 | `src/audit.rs` | The event record: one JSON line per Backoff, Defer or Cooldown, for an audit to read |
 | `web/` | The page, built into the binary in release builds. It has no commands of its own: everything it does goes through the API |
 | `tests/api.rs` | The whole program with simulated toys, driven through HTTP as a script would |

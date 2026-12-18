@@ -22,6 +22,7 @@ Read this once: the commands drive devices that touch a body. Start low, and kee
 - [Commands](#commands)
 - [Using it in Python](#using-it-in-python)
 - [Using it in shell scripts](#using-it-in-shell-scripts)
+- [Following the Coyote console](#following-the-coyote-console)
 - [Exit codes](#exit-codes)
 - [Troubleshooting](#troubleshooting)
 - [How it works](#how-it-works)
@@ -378,6 +379,57 @@ lovensectl.py stop
 (The `trap` line is the shell's `safely`: with `trap ... EXIT` the stop is sent
 even when the script fails.)
 
+## Following the Coyote console
+
+`coyote_bridge.py` makes a press of **Backoff, Defer or Cooldown on the Coyote
+console** (the DG-LAB console, `dg-lab-websocket-rs`) press the same button on
+every connected Lovense toy, so one press eases both devices off. It watches the
+console's live feed, the WebSocket its page uses, and calls `POST /holds` here.
+
+```sh
+python3 scripts/coyote_bridge.py                       # console on this computer, port 4000
+python3 scripts/coyote_bridge.py --coyote http://192.168.1.133:4000
+python3 scripts/coyote_bridge.py --dry-run             # say what it would press, press nothing
+```
+
+`--coyote` is also `$COYOTE_URL`. The Lovense server and its token are found as
+for `lovensectl.py` (`--url`, `--token`, `$LOVENSE_URL`, `$LOVENSE_TOKEN`, else
+this computer's `preferences.json`). It needs nothing but Python and
+`lovensectl.py` beside it, runs until stopped, and keeps trying if either side
+goes away.
+
+- **Only presses are copied, and only one way.** A channel on any box going into
+  a hold, or into a stronger one, presses that button (the strongest, if several
+  at once). Ending a hold early or letting it run out is not copied: each side
+  keeps its own timer. Pressing on the Lovense side does nothing to the Coyote.
+- **It only ever asks the toys to do less**, and the server's usual rules apply
+  (a toy already held by the same or a stronger button is left as it is).
+- **What is already held when it connects is not pressed**, and neither is
+  anything it finds again after a reconnect: it acts only on what it sees begin.
+- If no toy is connected, or the server refuses, it says so in its output and
+  carries on watching.
+- Each press it makes is written to the event record like any other (see
+  `log.eventsFile` in `docs/API.md`).
+
+To keep it running, a user service such as this (adjust the paths) does it:
+
+```ini
+# ~/.config/systemd/user/coyote-bridge.service
+[Unit]
+Description=Press the Lovense toys' Backoff, Defer and Cooldown when the Coyote's is pressed
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 %h/lovense-webserver-direct-rs/scripts/coyote_bridge.py --coyote http://192.168.1.133:4000
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+Then `systemctl --user daemon-reload && systemctl --user enable --now coyote-bridge`.
+
 ## Exit codes
 
 | Code | Means |
@@ -442,6 +494,10 @@ client and command line against the real server with **simulated toys**
 use `target/release/lovense-webserver-direct`, else `target/debug/...`, else
 `$LOVENSE_BIN`, and are skipped with a message if there is none: run `cargo build`
 first. No Bluetooth and none of your settings are touched.
+
+`python3 scripts/test_coyote_bridge.py` tests the bridge: how it reads the
+console's messages, and then the bridge itself against a stand-in for the console
+and the real server with simulated toys.
 
 These scripts have been tested against simulated toys only. The server
 underneath them has driven real toys.
