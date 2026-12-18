@@ -86,6 +86,10 @@ select, input[type="text"], input[type="number"] { background: var(--sunk); bord
 .alert { margin-top: 12px; padding: 10px 12px; border-radius: 12px; border: 2px solid var(--stop); background: color-mix(in srgb, var(--stop) 12%, transparent); font-size: 13px; }
 .alert.held { border-color: var(--caution); background: color-mix(in srgb, var(--caution) 14%, transparent); }
 .alert .btn { margin-top: 8px; }
+.offline summary { cursor: pointer; font-weight: 640; }
+.offline ul { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 10px; }
+.offline li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.offline li .grow { flex: 1 1 100%; }
 
 .stepper { display: inline-flex; align-items: center; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--surface); }
 .stepper button { width: 32px; height: 32px; border: 0; background: none; cursor: pointer; font-size: 18px; color: var(--ink-2); border-radius: 9px; }

@@ -32,6 +32,10 @@ the toys. Set a `token` (`lovensectl.py settings set token SECRET`), or listen o
 on this computer with `--bind loopback` (or `"bind": ["127.0.0.1"]` in
 `preferences.json`), if that is not what you want.
 
+**Placement limits** cap a toy by where it is being used, and warn about
+playlist items that ask for more; see
+[docs/API.md](docs/API.md#placement-limits).
+
 **Backoff, Defer and Cooldown** ease every toy off for a while without touching its
 playlist, from the page or `lovensectl.py`; see
 [docs/API.md](docs/API.md#backoff-defer-and-cooldown).
@@ -52,7 +56,8 @@ scripts/service/test_service.sh            # test the scripts against a fake sys
 ```
 
 Run `install.sh` again after pulling changes to update. Settings stay in
-`~/.config/lovense-webserver-direct/` and logs in `~/.logs/lovense-webserver-direct/`.
+`~/.config/lovense-webserver-direct/` and logs in `~/.logs/lovense-webserver-direct/`
+(they rotate, and never take more than 100 MB in all).
 `systemctl --user status lovense-webserver-direct` and
 `journalctl --user -u lovense-webserver-direct -f` show how it is doing. The
 installer warns if another `lovense*` service is running, because a toy takes one

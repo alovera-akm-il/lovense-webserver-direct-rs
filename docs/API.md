@@ -53,6 +53,9 @@ limits it to this computer; `"wifi"` is the Wi-Fi interface's address only.
 - **Nothing raises a held toy** (see [Backoff, Defer and Cooldown](#backoff-defer-and-cooldown)).
 - **A lost link is an error, not a silent success.** The toy is shown as `lost` with `mayBeRunning: true`, its playlist is paused, and it is reconnected and stopped, never resumed, when it comes back. Commands for a toy that is
   not connected are refused with `link_lost`.
+- **A toy that stops answering is not trusted** (the watchdog, [below](#safety-checks)).
+- **Nothing starts while the program is open to the network and unprotected**
+  (`open_network`, [below](#safety-checks)).
 - **Nothing starts by itself.** Loading a playlist, a session or a pattern, and a
   toy reconnecting, never start output. Only `start`, `play` and `run` do.
 - **Reconnecting a toy sends it a stop first.**
@@ -80,6 +83,7 @@ A toy:
   "link": "connected", "searching": false,
   "battery": 79, "rssi": -67,
   "maxLevel": 20, "autoConnect": true,
+  "placement": null, "placementLimit": null, "cap": 20,
   "base": [10, 10],
   "output": [4, 3],
   "activity": "playlist",
@@ -102,6 +106,17 @@ A toy:
   `deferTo` is where a Defer pressed now would put each motor.
 - `output` is what the toy is being sent now, per motor.
 - `lastReply` is the toy's last answer, so a script can tell a command arrived.
+- `watchdog` is `{ "state", "silentSecs", "wasRunning" }`: `state` is `ok`,
+  `reconnecting` or `emergency` ([below](#safety-checks)); the other two are `null`
+  and `false` while it is `ok`.
+- `offlineSecs` is how long the toy has been offline: `null` while it is connected,
+  otherwise the seconds since it was last connected (since the program started, if
+  it has not been). It starts again from 0 at each connection.
+- `folded` is true when the page should fold the toy away: it has been offline for
+  the time in `ui.foldOfflineMins` (60 minutes unless changed; 0 never folds). The
+  toy is still there, and every call works on it as before. **A toy whose link
+  dropped while it was playing or running is not folded** until it is connected
+  again or `switched-off` is called, so the warning stays in view.
 
 ## Live events
 
@@ -117,6 +132,40 @@ and Python's `urllib` can read it. Each message has a name and a JSON body:
 A comment line (`: ping`) arrives every 15 seconds, so a quiet stream is not a
 dead one. After a dropped connection, reconnect and the first message is the whole
 state again.
+
+## Placement limits
+
+A **placement** is a name for where a toy is being used, with the highest level a
+toy there is ever given. They are kept in `placements.json`, beside
+`preferences.json`:
+
+```json
+{ "version": 1, "placements": { "inner": 13, "outer": 18 } }
+```
+
+A toy's `cap` is the lower of its own `maxLevel` and its placement's limit. It
+applies to base levels, `run`, items' offsets and holds, and a lower limit takes
+effect at once, also on a toy that is running.
+
+| Request | Does |
+|---|---|
+| `GET /placements` | `{ "inner": 13, "outer": 18 }` |
+| `PATCH /placements` `{"inner": 12, "outer": null}` | Adds or changes; `null` removes (refused while a toy uses it) |
+| `PATCH /toys/{id}` `{"placement": "inner"}` | Puts a toy there; `""` for none |
+
+- **Warnings.** While an item in a toy's playlist asks for more than its
+  placement allows (base plus the item's offset), `warnings` in `GET /state` says
+  so, with code `over_placement_limit` and the item numbers. The toy is held at
+  the limit; nothing is refused.
+- **A name that is not in the file holds the toy at level 0**, with the warning
+  `placement_unknown`. So does a file that cannot be read, which is also never
+  written over.
+- A saved session records each toy's placement. Loading it puts the toys back
+  there, and is refused (`placement_missing`) if a placement no longer exists. A
+  toy saved without one keeps the placement it has.
+- A change that would raise the cap of a held toy is refused (`conflict`).
+- The file is read at start and again before a change made through
+  `PATCH /placements`, so restart the server after editing it by hand.
 
 ## Backoff, Defer and Cooldown
 
@@ -202,6 +251,7 @@ and the toy may still be running. A script should treat that as needing a person
 | `POST /toys/scan` `{"secs": 10}` | Looks for toys; `GET /toys/scan` lists what was found |
 | `POST /toys` `{"address": "...", "name": "..."}` | Adds a found toy |
 | `POST /toys/{id}/connect`, `.../disconnect` | Connects (and waits for the result) or disconnects. A connect tries up to three times, a second apart, because the first attempt often fails on BlueZ and the next works; if all fail it answers `connect_failed` (502, with `retrying: true` while the toy keeps trying in the background). A toy that is connected or reconnects is **told to stop first** |
+| `POST /toys/{id}/switched-off` | Says a toy that lost its link has been switched off by hand: clears `mayBeRunning`, and lets the page fold the toy away once it has been offline long enough. It does not stop the toy, which cannot be reached; it only takes back the warning. Answers with the toy |
 | `DELETE /toys/{id}` | Forgets a toy (refused while it is connected) |
 
 #### Saved toys
@@ -306,12 +356,52 @@ reworded. Extra fields give detail.
 | 409 | `in_use` | Something still refers to it |
 | 409 | `toy_missing` | A session needs a toy that is not connected |
 | 409 | `empty` | Nothing to play |
+| 409 | `open_network` | A start was refused: the program listens beyond this computer and no token is set (`listening` lists the addresses) |
 | 413 | `too_large` | Over 1 MB |
 | 422 | `invalid` | A value is out of range or the wrong type |
 | 422 | `invalid_file` | An upload could not be read |
 | 422 | `unsupported_format` | An upload format that is not read |
 | 422 | `unsupported_pattern` | The pattern does not work on this toy type |
 | 500 | `internal` | A fault in the program; it is logged |
+
+## Safety checks
+
+**The watchdog.** The program asks every connected toy for its battery every 3
+seconds, and any answer counts as a sign of life. A toy whose link is up but which
+has said nothing for `safety.silentSecs` (10 seconds) is in the state
+`reconnecting`: the program drops the link and connects again, and says so as a
+`notice` (`toy_silent`) and a warning. Connecting again does not end it; **only an
+answer does**, and the toy is then told to stop (`notice` `toy_answers`).
+
+If it is still silent after `safety.escalateSecs` (30 seconds in all) its state is
+`emergency` (`notice` and warning `toy_unreachable`). If it was playing or running
+when it went quiet (`wasRunning`), **every toy is stopped**, and the message says
+to switch it off with its own button. Such a toy is never folded away on the page.
+`POST /toys/{id}/switched-off` ends it once you have. These are different things:
+
+| What | When | What happens |
+|---|---|---|
+| Not answering | link up, no answer for `silentSecs` | reconnect it |
+| Link lost | the link dropped | reconnect, say it may still be running |
+| Emergency | no answer for `escalateSecs` after it was running | stop everything, tell the person to use the toy's button |
+
+`silentSecs` is 6 to 120, or 0 for off; `escalateSecs` is at least 5 more, up to
+600. Both apply at once.
+
+**The check before a session starts.** `POST /session/start`, `POST
+/toys/{id}/playlist/play` and `POST /toys/{id}/run` answer `409 open_network` when the
+program is listening on any address beyond this computer (a Wi-Fi address, `0.0.0.0`
+and so on) and **no `token` is set**. Either set a token, listen only on this
+computer (`bind` of `loopback`), or turn on `safety.allowOpenAccess` to say you know.
+Stop, base levels and everything that only quiets a toy are never refused. The
+warning `open_network` is in `warnings` while this is so. The check looks at the
+addresses the program is really listening on; a proxy that forwards to this computer
+(such as `tailscale serve`) cannot be seen, and counts as local.
+
+**Logs.** The program logs to `~/.logs/lovense-webserver-direct/` in files of at
+most `log.maxFileMb` (10) and never more than `log.maxTotalMb` (100) in all: the oldest
+files go first. The watchdog's steps, a refused start and a change to
+`allowOpenAccess` are logged. Changing `log` needs a restart.
 
 ## What a script needs
 

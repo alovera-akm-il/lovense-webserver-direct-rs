@@ -166,6 +166,24 @@ def parse_item(text):
     return parts[0].strip(), parse_duration(parts[1]), parse_offset(parts[2]) if len(parts) == 3 else 0
 
 
+def slug_of(name):
+    """The file name the server would give this name: lower case letters, digits and single dashes."""
+    return "-".join(re.findall(r"[a-z0-9]+", name.lower()))[:60].strip("-")
+
+
+def fmt_ago(seconds):
+    """'40 s', '5 min', '2 h 10 min', '3 days': how long something has been so."""
+    s = int(max(0, seconds or 0))
+    m = s // 60
+    if m < 1:
+        return "%d s" % s
+    if m < 60:
+        return "%d min" % m
+    if m < 2880:
+        return "%d h%s" % (m // 60, " %d min" % (m % 60) if m % 60 else "")
+    return "%d days" % (m // 1440)
+
+
 def fmt_time(seconds):
     s = int(max(0, round(seconds or 0)))
     return "%d:%02d:%02d" % (s // 3600, s % 3600 // 60, s % 60) if s >= 3600 else "%d:%02d" % (s // 60, s % 60)
@@ -337,10 +355,14 @@ class Client:
     def disconnect(self, toy_id):
         return self._post("/toys/%s/disconnect" % self._seg(toy_id))
 
+    def switched_off(self, toy_id):
+        """Says a toy that lost its link has been switched off by hand: it is no longer thought to be running."""
+        return self._post("/toys/%s/switched-off" % self._seg(toy_id))
+
     def forget(self, toy_id):
         return self.request("DELETE", "/toys/%s" % self._seg(toy_id))
 
-    def patch_toy(self, toy_id, name=None, max_level=None, auto_connect=None):
+    def patch_toy(self, toy_id, name=None, max_level=None, auto_connect=None, placement=None):
         """Renames a toy, changes its highest level, or sets whether it is connected by itself whenever it is found."""
         body = {}
         if name is not None:
@@ -349,7 +371,19 @@ class Client:
             body["maxLevel"] = max_level
         if auto_connect is not None:
             body["autoConnect"] = bool(auto_connect)
+        if placement is not None:
+            body["placement"] = placement  # "" for none
         return self.request("PATCH", "/toys/%s" % self._seg(toy_id), body=body)
+
+    # ---- placements
+
+    def placements(self):
+        """Each placement's name and the highest level a toy there is given."""
+        return self._get("/placements")
+
+    def set_placements(self, limits):
+        """Adds or changes placements from {name: limit}; a limit of None removes one."""
+        return self.request("PATCH", "/placements", body=limits)
 
     # ---- levels
 
@@ -643,6 +677,13 @@ def toy_summary(t):
             bits.append("%d dBm" % t["rssi"])
     elif t.get("mayBeRunning"):
         bits.append("MAY STILL BE RUNNING: use the toy's own button")
+    wd = t.get("watchdog") or {}
+    if wd.get("state") == "reconnecting":
+        bits.append("NOT ANSWERING for %d s, being reconnected" % wd.get("silentSecs", 0))
+    elif wd.get("state") == "emergency":
+        bits.append("NOT ANSWERING for %d s: SWITCH IT OFF with its own button" % wd.get("silentSecs", 0))
+    if link != "connected" and t.get("offlineSecs") is not None:
+        bits.append("offline %s%s" % (fmt_ago(t["offlineSecs"]), ", folded away on the page" if t.get("folded") else ""))
     head = "%s (%s)  %s  %s  max %s" % (t.get("name"), t.get("id"), t.get("modelLabel", t.get("model")), ", ".join(bits), t.get("maxLevel"))
     pl = t.get("playlist") or {}
     act = t.get("activity", "idle")
@@ -661,7 +702,8 @@ def toy_summary(t):
         where += "\n    staying at base until this item ends"
     return "%s\n    %s  base %s  sending %s%s%s" % (
         head, act, ",".join(map(str, t.get("base", []))) or "-", ",".join(map(str, out)) if out else "-", where,
-        "" if t.get("autoConnect", True) else "  (not connected by itself)")
+        ("" if t.get("autoConnect", True) else "  (not connected by itself)")
+        + ("\n    placement %s, up to level %s" % (t["placement"], t.get("cap")) if t.get("placement") else ""))
 
 
 def warning_text(w):
@@ -811,6 +853,13 @@ def cmd_connect(c):
     c.out.line("%s connected" % t["name"] + (", battery %d%%" % t["battery"] if t.get("battery") is not None else "") + ". It was stopped on connecting; nothing runs until you start it.")
 
 
+def cmd_switched_off(c):
+    tid = c.toy(c.args.toy)
+    t = c.api.switched_off(tid)
+    c.out.data(t)
+    c.out.line("%s is no longer thought to be running" % t["name"])
+
+
 def cmd_disconnect(c):
     tid = c.toy(c.args.toy)
     t = c.api.toy(tid)
@@ -857,6 +906,42 @@ def cmd_max(c):
     t = c.api.patch_toy(tid, max_level=c.args.level)
     c.out.data(t)
     c.out.line("%s will never be sent more than level %d" % (t["name"], t["maxLevel"]))
+
+
+# ---- placements
+
+def cmd_placements(c):
+    name, limit = c.args.name, c.args.limit
+    if name is None:
+        all_ = c.api.placements()
+        c.out.data(all_)
+        if not all_:
+            c.out.line("no placements yet: `placements NAME LIMIT` adds one")
+        users = c.api.toys()
+        for n, v in sorted(all_.items()):
+            here = [t["name"] for t in users if t.get("placement") == n]
+            c.out.line("%s: up to level %d%s" % (n, v, "  (%s)" % ", ".join(here) if here else ""))
+        return
+    if limit is None:
+        raise Usage("say the highest level, like `placements %s 10`, or `none` to remove it" % name)
+    if limit != "none" and not (limit.isdigit() and int(limit) <= LEVEL_MAX):
+        raise Usage("a limit is a level from 0 to %d, or `none` to remove the placement" % LEVEL_MAX)
+    if limit == "none" and name not in c.api.placements():
+        raise Usage("there is no placement called %r" % name)
+    r = c.api.set_placements({name: None if limit == "none" else int(limit)})
+    c.out.data(r)
+    c.out.line("%s removed" % name if limit == "none" else "%s: up to level %d" % (name, r[name]))
+
+
+def cmd_placement(c):
+    tid = c.toy(c.args.toy)
+    if c.args.name is None:
+        t = c.api.toy(tid)
+    else:
+        t = c.api.patch_toy(tid, placement="" if c.args.name == "none" else c.args.name)
+    c.out.data(t)
+    where = "has no placement" if not t.get("placement") else "is placed as %s" % t["placement"]
+    c.out.line("%s %s, and is given at most level %d" % (t["name"], where, t["cap"]))
 
 
 # ---- levels
@@ -1152,6 +1237,59 @@ def cmd_session_load(c):
     c.out.line("loaded session '%s'. Base levels are set; nothing is playing. Start it with `session start`." % c.args.slug)
 
 
+def cmd_session_new(c):
+    """Writes a saved session from the command line. Nothing on any toy is read into it, changed or started."""
+    a = c.args
+    name = a.name.strip()
+    slug = slug_of(name)
+    if not slug:
+        raise Usage("a session's name needs at least one letter or digit")
+    toy = c.api.find_toy(a.toy)
+    motors = len(toy["motors"])
+    base = parse_levels(a.base)
+    base = base if isinstance(base, list) else [base] * motors
+    if len(base) != motors:
+        raise Usage("%s takes %s" % (toy["name"], "one level" if motors == 1 else "1 or %d levels" % motors))
+    c.guard(base, "this session")
+
+    items = []
+    for spec in a.items:
+        ref, dur, level = parse_item(spec)
+        pat = c.pattern(ref)
+        # the server saves a session without looking, and only refuses it when it is loaded
+        if toy["model"] not in c.api.get("patterns", pat)["toys"]:
+            raise Usage("the pattern %s is not listed for %s (a %s)" % (pat, toy["name"], toy["model"]))
+        items.append({"pat": pat, "dur": dur, "level": level})
+    entry = {"toy": toy["id"], "base": base, "mode": a.mode, "items": items}
+    if a.placement is not None:
+        if a.placement not in c.api.placements():
+            raise Usage("there is no placement called %r" % a.placement)
+        entry["placement"] = a.placement
+
+    length = None if a.length is None else parse_duration(a.length, allow_zero=True)
+    if length is not None and length > MAX_SESSION_SECS:
+        raise Usage("a session is at most %s" % fmt_time(MAX_SESSION_SECS))
+
+    exists = any(i["slug"] == slug for i in c.api.library("sessions"))
+    if a.add:
+        if not exists:
+            raise Usage("there is no saved session %s to add to" % slug)
+        doc = c.api.get("sessions", slug)
+        doc["toys"] = [t for t in doc["toys"] if t["toy"] != toy["id"]] + [entry]
+        if length is not None:
+            doc["length"] = length
+    else:
+        if exists and not a.replace:
+            raise Refused("a session %s is already saved; --replace overwrites it, --add puts this toy into it" % slug)
+        doc = {"name": name, "length": length or 0, "toys": [entry]}
+
+    saved = c.api.put("sessions", slug, doc)
+    c.out.data(saved)
+    who = ", ".join(t["toy"] for t in saved["toys"])
+    c.out.line("saved session %s for %s, %s. Nothing was loaded or started; `session load %s` loads it."
+               % (slug, who, fmt_time(saved["length"]) if saved["length"] else "until stopped", slug))
+
+
 def cmd_session_wait(c):
     st = c.api.wait_until(lambda s: s["session"]["status"] == c.args.state, c.args.timeout)
     c.out.data(st["session"])
@@ -1225,8 +1363,10 @@ def parse_bool(text):
 
 
 SETTING_KEYS = {
-    "theme": (("ui", "theme"), str), "libDur": (("ui", "libDur"), int),
+    "theme": (("ui", "theme"), str), "libDur": (("ui", "libDur"), int), "foldOfflineMins": (("ui", "foldOfflineMins"), int),
     "stopOnStart": (("safety", "stopOnStart"), parse_bool), "keepAwake": (("safety", "keepAwake"), parse_bool),
+    "silentSecs": (("safety", "silentSecs"), int), "escalateSecs": (("safety", "escalateSecs"), int),
+    "allowOpenAccess": (("safety", "allowOpenAccess"), parse_bool),
     "maxTotalMb": (("log", "maxTotalMb"), int), "maxFileMb": (("log", "maxFileMb"), int),
     "port": ((None, "port"), int), "bind": ((None, "bind"), lambda v: [x for x in re.split(r"[,\s]+", v) if x]),
     "token": ((None, "token"), lambda v: v or None),
@@ -1251,6 +1391,8 @@ def cmd_settings_set(c):
         raise Usage("cannot read %r for %s" % (c.args.value, key)) from None
     if key == "bind" and not c.args.yes:
         raise Refused("bind decides who can reach the toys (wifi means anyone on the network). Add --yes if you mean it.")
+    if key == "allowOpenAccess" and value and not c.args.yes:
+        raise Refused("this lets a session start although anyone who can reach the program could drive the toys. Add --yes if you mean it.")
     r = c.api.patch_settings(**({group: {name: value}} if group else {name: value}))
     c.out.data(r)
     c.out.line("%s set" % key)
@@ -1335,10 +1477,15 @@ def build_parser():
     cmd("add", cmd_add, "add a found toy", A("address"), A("name", nargs="?", help="default: the name it advertises"), A("--model", choices=["edge", "hush", "machine"]))
     cmd("connect", cmd_connect, "connect a toy (waits up to ~10 seconds); it is stopped on connecting", toy)
     cmd("disconnect", cmd_disconnect, "disconnect a toy", toy)
+    cmd("switched-off", cmd_switched_off, "say a toy that lost its link has been switched off by hand (clears its warning)", toy)
     cmd("forget", cmd_forget, "forget a toy (it must be disconnected)", toy)
     cmd("rename", cmd_rename, "rename a toy", toy, A("name"))
     cmd("auto", cmd_auto, "whether a saved toy is connected by itself whenever it is found (on or off; no value shows it)", toy, A("state", nargs="?", choices=["on", "off"]))
     cmd("max", cmd_max, "set the highest level a toy will ever be sent", toy, A("level", type=int))
+
+    cmd("placements", cmd_placements, "the placements and their highest levels; add, change or remove one",
+        A("name", nargs="?"), A("limit", nargs="?", help="a level from 0 to 20, or none to remove"))
+    cmd("placement", cmd_placement, "say where a toy is being used (a placement's name, or none; no value shows it)", toy, A("name", nargs="?"))
 
     cmd("base", cmd_base, "set base levels (one number for every motor, or one for each: 5 or 5,3)", toy, A("levels", nargs="+"))
     cmd("run", cmd_run, "run at exact levels for a time, then stop (5 30s, or 5,3 2m)", toy, A("levels"), A("time"),
@@ -1383,6 +1530,15 @@ def build_parser():
     cmd("pause", cmd_session_pause, "pause the session", parent=sesub)
     cmd("stop", cmd_stop, "stop everything (the same as `stop`)", A("toys", nargs="*", metavar="toy"), parent=sesub)
     cmd("save", cmd_session_save, "save the session", A("name"), A("--replace", action="store_true"), parent=sesub)
+    sn = cmd("new", cmd_session_new, "write a saved session without loading or starting anything. Items are PATTERN:TIME[:LEVEL]", A("name"),
+             A("items", nargs="+", metavar="ITEM"), A("--toy", required=True, help="the toy the items are for"),
+             A("--base", required=True, help="its base level: 5, or 5,3 for two motors"),
+             A("--length", help="90m, 2h, or 0 for until stopped (the default)"),
+             A("--placement", help="without it the toy keeps the placement it has when the session is loaded"),
+             A("--mode", choices=["once", "loop", "shuffle"], default="loop"), parent=sesub)
+    over = sn.add_mutually_exclusive_group()
+    over.add_argument("--replace", action="store_true", help="overwrite a saved session of this name")
+    over.add_argument("--add", action="store_true", help="put this toy into a saved session, keeping its other toys")
     cmd("load", cmd_session_load, "load a saved session (nothing starts)", A("slug"), parent=sesub)
     cmd("wait", cmd_session_wait, "wait until the session is stopped, running or paused", A("state", choices=["stopped", "running", "paused"]),
         A("--timeout", type=float, help="give up after this many seconds (exit status 1)"), parent=sesub)

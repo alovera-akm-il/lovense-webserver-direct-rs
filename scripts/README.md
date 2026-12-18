@@ -141,10 +141,14 @@ Options for every command, before or after it:
 | `add ADDRESS [NAME] [--model edge\|hush\|machine]` | Adds a found toy, and **saves** it: next time the server starts, or the toy is switched on, it is found and connected by itself (see `auto`). The name defaults to the one it advertises; the model is worked out from what it offers |
 | `connect TOY` | Connects, and waits for the result (up to three tries, about ten seconds). The toy is stopped on connecting |
 | `disconnect TOY` | Disconnects. Refused for a toy that is running, unless `--yes` |
+| `switched-off TOY` | Says a toy that lost its link, or stopped answering, has been switched off by hand, which clears its warning |
 | `forget TOY` | Removes a toy from the list (it must be disconnected) |
 | `rename TOY NAME` | Renames it |
 | `auto TOY [on\|off]` | Whether a saved toy is connected by itself whenever it is found (at start, and when it is switched on later). With no value, shows the setting. On by default |
 | `max TOY LEVEL` | The highest level that toy will ever be sent |
+| `placements` | The placements, their highest levels and which toys are there |
+| `placements NAME LIMIT` | Adds or changes a placement (a level from 0 to 20); `none` as the limit removes it, if no toy uses it |
+| `placement TOY [NAME]` | Where a toy is being used, which caps it: a placement's name or `none`. With no name, shows it |
 
 ### Levels
 
@@ -204,8 +208,23 @@ The session runs every connected toy's playlist together.
 | `session pause` | Pauses it |
 | `session stop` | Stops everything; the same as `stop` |
 | `session save NAME [--replace]` | Saves the session (each toy's playlist and base level) |
+| `session new NAME --toy TOY --base LEVELS [--length TIME] [--placement P] [--mode M] [--replace\|--add] ITEM...` | Writes a saved session without touching any toy (below) |
 | `session load SLUG` | Loads a saved session: sets playlists and base levels, starts nothing. Refused (`toy_missing`) if it needs a toy that is not connected |
 | `session wait stopped\|running\|paused [--timeout S]` | Waits for the session to be in that state |
+
+`session new` makes a session without building it on the toys first, so it can be
+used while something is playing:
+
+```sh
+lovensectl.py session new evening --toy edger --base 8 --length 1h rolling:45m tease:15m:-3
+lovensectl.py session new evening --add --toy hush --base 4 rolling:1h
+```
+
+Items are `PATTERN:TIME[:OFFSET]`, as for `playlist set`. Each pattern must be
+listed for that toy's type. `--add` puts another toy into a saved session, or
+writes that toy's part again. Without `--length` a new session runs until
+stopped. Without `--placement` the toy keeps whatever placement it has when the
+session is loaded. A base level above 12 needs `--yes`.
 
 ### Library
 
@@ -224,7 +243,7 @@ Kinds: `waveforms`, `patterns`, `playlists`, `sessions`.
 | Command | Does |
 |---|---|
 | `settings show` | The settings |
-| `settings set KEY VALUE` | Changes one and saves it. Keys: `theme`, `libDur`, `stopOnStart`, `keepAwake`, `maxTotalMb`, `maxFileMb`, `port`, `bind`, `token`. On/off keys take `on` or `off`; `bind` takes a comma list (and needs `--yes`); an empty `token` removes it. `port`, `bind` and `maxTotalMb`/`maxFileMb` need a restart of the server, and it says so |
+| `settings set KEY VALUE` | Changes one and saves it. Keys: `theme`, `libDur`, `foldOfflineMins` (minutes a toy may be offline before the page folds it away; `0` never), `stopOnStart`, `keepAwake`, `silentSecs` (seconds a connected toy may say nothing before it is reconnected; 0 is off), `escalateSecs` (seconds in all before every toy is stopped), `allowOpenAccess` (needs `--yes`), `maxTotalMb`, `maxFileMb`, `port`, `bind`, `token`. On/off keys take `on` or `off`; `bind` takes a comma list (and needs `--yes`); an empty `token` removes it. `port`, `bind` and `maxTotalMb`/`maxFileMb` need a restart of the server, and it says so |
 
 ### Waiting
 
@@ -320,7 +339,8 @@ Each method returns the server's reply as parsed JSON. `toy_id` is the id
 | Group | Methods |
 |---|---|
 | Reading | `info()`, `health()`, `state()`, `toys()`, `toy(id)`, `find_toy(ref)` |
-| Finding toys | `scan(secs)`, `scan_results()`, `add_toy(address, name, model=None)`, `connect(id)`, `disconnect(id)`, `forget(id)`, `patch_toy(id, name=, max_level=, auto_connect=)` |
+| Finding toys | `scan(secs)`, `scan_results()`, `add_toy(address, name, model=None)`, `connect(id)`, `disconnect(id)`, `switched_off(id)`, `forget(id)`, `patch_toy(id, name=, max_level=, auto_connect=)` |
+| Placements | `placements()`, `set_placements({name: limit})`, `patch_toy(id, placement=)` |
 | Levels | `base(id, levels)`, `run(id, levels, secs)`, `stop(id)`, `stop_all()` |
 | Holds | `press_hold(kind, id=None)`, `end_holds(id=None)`, `hold_settings()`, `set_hold_settings(...)` |
 | Playlists | `playlist(id)`, `set_playlist(id, items, mode)`, `set_mode(id, mode)`, `add_item(id, pat, dur, level)`, `patch_item(id, index, dur=, level=)`, `delete_item(id, index)`, `move_item(id, from, to)`, `play(id)`, `pause(id)`, `next(id)`, `prev(id)`, `jump(id, index)`, `save_playlist(id, name, replace)` |
@@ -384,6 +404,14 @@ Error messages go to standard error; results go to standard output.
   server keeps trying in the background when it says so.
 - **`link_lost`**: the toy dropped its connection and **may still be running**.
   `connect` it again, which stops it, or use its own button.
+- **`open_network`**: a start was refused because the program can be reached from
+  the network and has no token. Set one (`settings set token SECRET`), listen only
+  on this computer (`settings set bind loopback --yes`), or accept it
+  (`settings set allowOpenAccess on --yes`). Stopping is never refused.
+- **`status` says `NOT ANSWERING`**: the toy's link is up but it has stopped
+  replying. It is being reconnected; if it says `SWITCH IT OFF`, every toy has been
+  stopped and the toy has to be switched off with its own button, after which
+  `switched-off TOY` clears the warning.
 - **A command timed out**: the command may have arrived. Look with `status`
   before sending it again.
 - **`unsupported_pattern`**: that pattern does not work on that type of toy.

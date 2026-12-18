@@ -42,9 +42,20 @@ applies while playing; a stop is immediate. These limits are proposals.
   its own Stop), the session, and for each toy a live graph (time against level)
   and its playlist.
 - **Library:** waveforms and patterns; upload, draw, edit, download, delete.
-- **Settings:** theme, max level for each toy, Bluetooth links.
+- **Settings:** theme, max level for each toy, Bluetooth links, and how long a toy may be offline before the page folds it into a list of its own (a toy that dropped while running is not folded, so its warning stays).
 - **Stop** is always on screen and is also the `Esc` key. It stops every toy and
   sets every base level to 0. `Space` starts or pauses the session.
+
+## Placement limits
+
+`max` in the formula above is the toy's `cap`: the lower of its own limit and the
+limit of the placement it is assigned to (`src/placement.rs`; routes and rules in
+[API.md](API.md#placement-limits)). Limits are levels, not percentages.
+
+- The cap is applied where levels are worked out, and again on everything sent.
+- It fails closed: an unknown placement or an unreadable file means level 0.
+- Changing a placement cannot raise a held toy.
+- Items that ask for more than the cap are warned about, and held at it.
 
 ## Backoff, Defer and Cooldown
 
@@ -168,12 +179,12 @@ one format to read; it has no comments):
   "port": 4100,
   "bind": ["0.0.0.0"],
   "token": null,
-  "ui": { "theme": "system", "libDur": 30 },
+  "ui": { "theme": "system", "libDur": 30, "foldOfflineMins": 60 },
   "toys": [{ "id": "edger", "name": "Edger", "model": "edge", "maxLevel": 20,
              "link": "local", "address": "AA:BB:CC:DD:EE:FF", "autoConnect": true }],
   "links": [{ "id": "local", "kind": "bluez", "adapter": "" }],
-  "safety": { "stopOnStart": true, "keepAwake": true },
-  "log": { "maxTotalMb": 500, "maxFileMb": 20 },
+  "safety": { "stopOnStart": true, "keepAwake": true, "silentSecs": 10, "escalateSecs": 30, "allowOpenAccess": false },
+  "log": { "maxTotalMb": 100, "maxFileMb": 10 },
   "library": { "waveforms": [], "patterns": [], "playlists": [], "sessions": [] },
   "seededDefaults": true
 }
@@ -198,7 +209,7 @@ console) or until stopped, and a single playlist item can last as long.
 - **Saved while running:** the session's progress goes to `workspace.json` every
   few seconds after a change. After a restart it comes back **stopped**, never running.
 - **Logs:** one line when something changes, not one a second, so a long session
-  stays inside the 500 MB cap.
+  stays inside the 100 MB cap.
 - **Preview:** the mockup's 60× speed button lets you watch hours go by in minutes.
 
 **The risk is a program failure.** If the program dies, or the computer sleeps,
@@ -257,6 +268,29 @@ warn when a toy's charge looks too low for the time left.
 - There is no password, as in the DG-LAB console: the default `bind` is `0.0.0.0`
   (every network interface), so anyone on the network can drive the toys unless a
   `token` is set or `bind` is `["127.0.0.1"]`.
+- **Nothing starts while it is open and unprotected.** A session, a playlist or a
+  `run` is refused (`open_network`) when the program listens on any address beyond
+  this computer and there is no `token`, unless `safety.allowOpenAccess` is on.
+  It looks at the addresses it is really listening on, so `bind` is not trusted
+  to say. A reverse proxy such as `tailscale serve` that forwards to this computer
+  cannot be seen, and counts as local.
+- **The watchdog** catches a toy whose link is up but which has stopped answering.
+  The program asks every connected toy for its battery every 3 seconds, and any
+  answer counts. After `silentSecs` (10) of nothing it drops the link and connects
+  again. If the toy has still not answered after `escalateSecs` (30) in all, and it
+  was playing or running when it went quiet, **every toy is stopped**, the page
+  and the log say to switch it off with its own button, and the toy is kept in
+  view. Connecting again is not proof that it is back: only an answer is, and it
+  is then told to stop. Three cases are told apart: *not answering* (link up, no
+  reply: the watchdog), *link lost* (the link dropped: reconnect, and tell the
+  person it may still be running) and *emergency* (still silent at `escalateSecs`
+  after it was running). A toy that was idle when it went quiet is reconnected and
+  reported, and nothing else is stopped.
+- **Logs** go to `~/.logs/lovense-webserver-direct/`, one line when something
+  changes, in files of at most 10 MB. The oldest are deleted so that the folder
+  never holds more than 100 MB, including files from earlier runs. Both limits are
+  settings (`log.maxFileMb`, `log.maxTotalMb`). The watchdog's steps, a refused
+  start and a change to `allowOpenAccess` are all logged.
 
 ## Program layout
 
@@ -264,6 +298,7 @@ warn when a toy's charge looks too low for the time left.
 |---|---|
 | `src/link/mod.rs` | `ToyLink` trait: scan, connect, write, replies, signal |
 | `src/link/bluez.rs` | Local Bluetooth with `btleplug`, on the adapter chosen by address; signal strength of a live link read through a raw HCI socket |
+| `src/link/scan_gate.rs` | One Bluetooth scan shared by every toy and request that needs one, stopped when the last is done, even if its task is cancelled. Without it, two toys searching at once, or a scan request given up on half way, left the adapter refusing every later scan with "Operation already in progress" |
 | `src/link/sim.rs` | Simulated toys, for tests and `--sim` |
 | `src/protocol.rs` | Lovense commands and replies, service UUID matching |
 | `src/model.rs` | Toy types, waveforms, patterns, playlists, slugs |
@@ -337,9 +372,9 @@ Not built yet: the ESP32 relay (phase 2), and the items below.
 4. How the Mini Sex Machine actually moves at each level. It was tried once: it is
    model `FS` (firmware 04), advertises `46530001-0023-4bd4-bbd5-a6920e4c5653`,
    acknowledged `Vibrate:n;` at 4, 8, 12, 16 and 20, and reports its battery as
-   `s100;` while running (it runs on mains power, so it always reads 100). The
-   lowest level that moves it, and whether 20 is its full speed, still have to be
-   watched. See the [test notes](mini-sex-machine.md).
+   `s100;` while running (it runs on mains power, so it always reads 100). Its
+   owner reports that it already moves at level 1; whether 20 is its full speed
+   still has to be watched. See the [test notes](mini-sex-machine.md).
 5. How many toys an ESP32 can hold at once, and its range here.
 
 ## Not in this design yet

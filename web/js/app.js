@@ -142,9 +142,10 @@ function setOnline(on) {
 }
 
 function onState(d) {
-  S.st = d;
+  S.st = d; S.stAt = performance.now();
   if (d.ui && d.ui.theme !== S.theme) { S.theme = d.ui.theme; applyTheme(); }
-  if (!S.shown || !d.toys.some(t => t.id === S.shown)) S.shown = d.toys[0]?.id ?? null;
+  const on = d.toys.filter(t => !t.folded);
+  if (!S.shown || !on.some(t => t.id === S.shown)) S.shown = on[0]?.id ?? null;
   setOnline(true);
   renderAll();
 }
@@ -234,8 +235,8 @@ function drawScope(canvas, t) {
   }
   ctx.textAlign = 'center'; ctx.textBaseline = 'top';
   for (let s = 0; s <= SCOPE_SECS; s += 5) ctx.fillText(s === SCOPE_SECS ? 'now' : `−${SCOPE_SECS - s}s`, PAD.l + pw * s / SCOPE_SECS, h - PAD.b + 6);
-  if (t.maxLevel < max) {
-    const y = PAD.t + ph * (1 - t.maxLevel / max);
+  if (t.cap < max) {
+    const y = PAD.t + ph * (1 - t.cap / max);
     ctx.setLineDash([4, 4]); ctx.strokeStyle = css('--caution'); ctx.beginPath(); ctx.moveTo(PAD.l, y); ctx.lineTo(w - PAD.r, y); ctx.stroke(); ctx.setLineDash([]);
   }
   const h0 = S.hist[t.id] || [], now = performance.now() / 1000;
@@ -268,6 +269,17 @@ function renderAll() {
 function redrawAll() { if (S.st) { drawTimeline(); drawScopes(); drawStrips(); } if (S.view === 'library') { drawTiles(); drawDetail(); } }
 
 const toy = id => S.st?.toys.find(t => t.id === id);
+/* The toys on the page; one that has been offline for the set time is folded into the list below them. */
+const onPage = () => S.st.toys.filter(t => !t.folded);
+/* How long ago, from seconds: "5 min", "2 h 10 min", "3 days". */
+function ago(secs) {
+  const m = Math.floor(secs / 60);
+  if (m < 1) return 'less than a minute';
+  if (m < 60) return `${m} min`;
+  if (m < 2880) return `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ''}`;
+  return `${Math.floor(m / 1440)} days`;
+}
+const offlineFor = t => (t.offlineSecs ?? 0) + (performance.now() - S.stAt) / 1000;
 const patName = s => S.pat[s]?.name ?? s;
 
 /* -- toy cards -- */
@@ -275,14 +287,18 @@ function cardHtml(t) {
   const motors = t.motors.map((name, m) => `
     <div class="motor" data-m="${m}">
       <div class="row between"><span class="label">${esc(name)}: base level</span><span class="fine">output <span class="num" data-out="${m}">–</span></span></div>
-      <div class="motor-body"><span class="level num" data-lv="${m}">0</span><input type="range" min="0" max="${t.maxLevel}" step="1" value="0" data-base="${m}" aria-label="${esc(name)} base level"></div>
+      <div class="motor-body"><span class="level num" data-lv="${m}">0</span><input type="range" min="0" max="${t.cap}" step="1" value="0" data-base="${m}" aria-label="${esc(name)} base level"></div>
       <div class="steps">${[-5, -1, 1, 5].map(d => `<button type="button" class="btn" data-act="step" data-m="${m}" data-d="${d}">${d > 0 ? '+' : '−'}${Math.abs(d)}</button>`).join('')}</div>
     </div>`).join('');
-  const alert = t.link === 'lost' ? `<div class="alert"><b>${esc(t.name)} lost its Bluetooth link.</b> It may still be running. Switch it off on the toy. The program keeps trying to reconnect and will tell it to stop.</div>`
-    : t.mayBeRunning ? `<div class="alert held"><b>${esc(t.name)} may still be running.</b> Its link dropped earlier. Switch it off on the toy if it is.</div>` : '';
+  const off = '<button type="button" class="btn btn-sm" data-act="off">I\u2019ve switched it off</button>';
+  const wd = t.watchdog || { state: 'ok' };
+  const alert = wd.state === 'emergency' ? `<div class="alert"><b>${esc(t.name)} stopped answering ${wd.silentSecs} s ago.</b> ${wd.wasRunning ? 'It cannot be stopped from here, and every other toy has been stopped.' : 'It was not running.'} Switch it off with its own button now.<br>${off}</div>`
+    : wd.state === 'reconnecting' ? `<div class="alert held"><b>${esc(t.name)} is not answering.</b> Its link is up but it has said nothing for ${wd.silentSecs} s. Reconnecting it. If it stays silent, ${wd.wasRunning ? 'every toy will be stopped' : 'you will be told'}.</div>`
+    : t.link === 'lost' ? `<div class="alert"><b>${esc(t.name)} lost its Bluetooth link.</b> It may still be running. Switch it off on the toy. The program keeps trying to reconnect and will tell it to stop.${t.mayBeRunning ? '<br>' + off : ''}</div>`
+    : t.mayBeRunning ? `<div class="alert held"><b>${esc(t.name)} may still be running.</b> Its link dropped earlier. Switch it off on the toy if it is.<br>${off}</div>` : '';
   const canConnect = t.link === 'disconnected' || t.link === 'lost';
   return `<section class="rail-sec" data-toy="${esc(t.id)}">
-    <div class="toy-head"><div class="grow"><h3><span class="led" data-led role="img"></span>${esc(t.name)}</h3><p class="fine">${esc(t.modelLabel)}</p></div>
+    <div class="toy-head"><div class="grow"><h3><span class="led" data-led role="img"></span>${esc(t.name)}</h3><p class="fine">${esc(t.modelLabel)}${t.placement ? ` · ${esc(t.placement)}, up to ${t.cap}` : ''}</p></div>
       <span class="bars" data-bars title="Signal strength"><i style="height:4px"></i><i style="height:7px"></i><i style="height:10px"></i><i style="height:14px"></i></span>
       <button type="button" class="btn btn-sm" data-act="edit">Edit</button></div>
     <div class="battery"><span data-batt-txt>Battery –</span><div class="bar"><i data-batt></i></div></div>
@@ -292,12 +308,26 @@ function cardHtml(t) {
       <button type="button" class="btn btn-sm" data-act="stoptoy">Stop this toy</button>
     </div></section>`;
 }
+/* The toys that have been offline for the set time: one line each, closed until opened. */
+function foldedHtml(toys) {
+  const rows = toys.map(t => `<li data-toy="${esc(t.id)}"><div class="grow"><span class="led ${light(t).cls}" role="img" aria-label="${light(t).text}" title="${light(t).text}"></span><strong>${esc(t.name)}</strong>
+      <span class="fine" data-off>offline ${ago(offlineFor(t))}</span>${t.mayBeRunning ? ' <span class="fine">· may still be running</span>' : ''}</div>
+      ${t.mayBeRunning ? '<button type="button" class="btn btn-sm" data-act="off" title="Say you have switched it off">Switched off</button>' : ''}
+      <button type="button" class="btn btn-sm btn-ink" data-act="connect">Connect</button><button type="button" class="btn btn-sm" data-act="edit">Edit</button></li>`).join('');
+  return `<details class="rail-sec offline"${S.offlineOpen ? ' open' : ''}><summary>Offline toys (${toys.length})</summary><ul>${rows}</ul></details>`;
+}
 function renderCards() {
-  const toys = S.st.toys;
-  const sig = toys.map(t => [t.id, t.name, t.model, t.link, t.maxLevel, t.mayBeRunning, t.autoConnect].join('|')).join('#');
+  const toys = onPage(), folded = S.st.toys.filter(t => t.folded);
+  const sig = toys.map(t => [t.id, t.name, t.model, t.link, t.cap, t.placement, t.mayBeRunning, t.autoConnect, t.watchdog?.state].join('|')).join('#');
   if (sig !== last.cards) {
     last.cards = sig;
-    $('#toyCards').innerHTML = toys.length ? toys.map(cardHtml).join('') : '<section class="rail-sec"><p class="fine">No toys yet. Switch one on and press “Look for toys”.</p></section>';
+    $('#toyCards').innerHTML = toys.length ? toys.map(cardHtml).join('')
+      : `<section class="rail-sec"><p class="fine">${folded.length ? 'No toy is connected. The ones set up here are in the list below.' : 'No toys yet. Switch one on and press “Look for toys”.'}</p></section>`;
+  }
+  const fsig = folded.map(t => [t.id, t.name, t.link, t.mayBeRunning, t.searching].join('|')).join('#');
+  if (fsig !== last.fold) {
+    last.fold = fsig;
+    $('#offlineToys').innerHTML = folded.length ? foldedHtml(folded) : '';
   }
   const seg = toys.map(t => `<button type="button" data-toy="${esc(t.id)}" class="${t.id === S.shown ? 'on' : ''}"><span class="led ${light(t).cls}" role="img" aria-label="${light(t).text}" title="${light(t).text}"></span>${esc(t.name)}${t.battery != null ? ` <span class="seg-batt num">${t.battery}%</span>` : ''}</button>`).join('');
   if (seg !== last.seg) { last.seg = seg; $('#toySeg').innerHTML = seg; }
@@ -340,7 +370,7 @@ function updateCards() {
 
 /* -- session -- */
 function renderSession() {
-  const s = S.st.session, toys = S.st.toys;
+  const s = S.st.session, toys = onPage();
   const connected = toys.filter(t => t.link === 'connected');
   $('#sessLen').textContent = lenLabel(s.length);
   $('#sessSummary').textContent = (s.name ? `Loaded: ${s.name}. ` : '') + (connected.length ? `${connected.length} of ${toys.length} toys connected.` : 'No toy is connected.');
@@ -368,7 +398,7 @@ function updateSession() {
 
 /* -- plan -- */
 function renderTimeline() {
-  const toys = S.st.toys, s = S.st.session;
+  const toys = onPage(), s = S.st.session;
   $('#tlHint').textContent = s.length ? `The whole session, ${lenLabel(s.length)}.` : 'Until stopped: the first 4 hours.';
   const sig = toys.map(t => t.id + t.name).join('|');
   if (sig !== last.tl) {
@@ -434,7 +464,7 @@ function panelHtml(t) {
       <div class="stepper s-lvl" title="Added to the base level"><button type="button" data-act="lvl" data-d="-1" aria-label="Lower">−</button><span>${it.level > 0 ? '+' : ''}${it.level}</span><button type="button" data-act="lvl" data-d="1" aria-label="Higher">+</button></div>
       <button type="button" class="x" data-act="rm" aria-label="Remove">✕</button></li>`).join('');
   return `<section class="panel" data-toy="${esc(t.id)}">
-    <div class="panel-head"><div><h2>${esc(t.name)}</h2><p class="fine">${esc(t.modelLabel)}. Output = pattern × (base + item offset), at most ${t.maxLevel}.</p></div>
+    <div class="panel-head"><div><h2>${esc(t.name)}</h2><p class="fine">${esc(t.modelLabel)}. Output = pattern × (base + item offset), at most ${t.cap}.</p></div>
       <details class="menu" data-menu="pl"><summary class="btn">Saved playlists</summary><div class="menu-body"></div></details></div>
     <div class="now"><div class="now-title" data-now></div><span class="num fine" data-nowpos></span></div>
     <div class="scope"><canvas></canvas></div>
@@ -449,8 +479,8 @@ function panelHtml(t) {
 }
 function renderPanels() {
   const t = toy(S.shown), host = $('#toyPanels');
-  if (!t) { host.innerHTML = '<p class="empty-hint">No toys yet.</p>'; last.panel = null; return; }
-  const sig = JSON.stringify([t.id, t.name, t.link, t.maxLevel, t.playlist.items, t.playlist.mode, t.playlist.status === 'playing', Object.keys(S.pat).length]);
+  if (!t) { host.innerHTML = `<p class="empty-hint">${S.st.toys.length ? 'No toy is on the page: they are all in the offline list.' : 'No toys yet.'}</p>`; last.panel = null; return; }
+  const sig = JSON.stringify([t.id, t.name, t.link, t.cap, t.playlist.items, t.playlist.mode, t.playlist.status === 'playing', Object.keys(S.pat).length]);
   if (sig !== last.panel && !dragging) { last.panel = sig; host.innerHTML = panelHtml(t); drawStrips(); renderPlMenu(); }
   else if (!dragging) renderPlMenu();
 }
@@ -488,7 +518,7 @@ function updateLive() {
 let dragging = false;
 const card = el => el.closest('[data-toy]')?.dataset.toy;
 
-$('#toyCards').addEventListener('click', async e => {
+async function toyClick(e) {
   const b = e.target.closest('[data-act]'); if (!b) return;
   const id = card(b), t = toy(id); if (!t) return;
   const act = b.dataset.act;
@@ -496,12 +526,18 @@ $('#toyCards').addEventListener('click', async e => {
   else if (act === 'disconnect') await run(() => api('POST', `/toys/${id}/disconnect`));
   else if (act === 'stoptoy') await stopResult(await run(() => api('POST', `/toys/${id}/stop`)));
   else if (act === 'edit') editToy(t);
+  else if (act === 'off') await run(() => api('POST', `/toys/${id}/switched-off`), `${t.name} is no longer thought to be running.`);
   else if (act === 'step') {
     const sl = $(`[data-base="${b.dataset.m}"]`, b.closest('[data-toy]'));
-    sl.value = clamp(+sl.value + +b.dataset.d, 0, t.maxLevel);
+    sl.value = clamp(+sl.value + +b.dataset.d, 0, t.cap);
     await sendBase(b.closest('[data-toy]'));
   }
-});
+}
+$('#toyCards').addEventListener('click', toyClick);
+$('#offlineToys').addEventListener('click', toyClick);
+$('#offlineToys').addEventListener('toggle', e => { S.offlineOpen = e.target.open; }, true);
+/* "2 h 10 min" keeps counting between the server's updates */
+setInterval(() => { if (S.st) for (const el of $$('#offlineToys [data-off]')) { const t = toy(el.closest('[data-toy]')?.dataset.toy); if (t) el.textContent = 'offline ' + ago(offlineFor(t)); } }, 30000);
 $('#toyCards').addEventListener('input', e => { if (e.target.matches('[data-base]')) { const c = e.target.closest('[data-toy]'); $(`[data-lv="${e.target.dataset.base}"]`, c).textContent = e.target.value; } });
 $('#toyCards').addEventListener('change', e => { if (e.target.matches('[data-base]')) sendBase(e.target.closest('[data-toy]')); });
 const baseSending = new Set();
@@ -515,7 +551,7 @@ async function sendBase(c) {
       const levels = $$('[data-base]', c).map(s => +s.value);
       const t = toy(id);
       const r = await run(() => api('PUT', `/toys/${id}/base`, { levels }));
-      if (r && r.clamped && t) toast(`${t.name}'s limit is ${t.maxLevel}.`);
+      if (r && r.clamped && t) toast(`${t.name}'s limit is ${t.cap}.`);
       if (r && r.applied && t) t.base = r.applied;
       again = $$('[data-base]', c).some((s, i) => +s.value !== levels[i]);
     }
@@ -533,11 +569,19 @@ async function stopResult(r) {
 $('#btnStopAll').onclick = stopAll;
 async function stopAll() { await stopResult(await run(() => api('POST', '/stop'))); }
 
+/* The choices for where a toy is being used; one that placements.json no longer has stays listed, so that it shows. */
+function placementOptions(t) {
+  const all = S.st.placements || {};
+  const names = Object.keys(all);
+  if (t.placement && !(t.placement in all)) names.push(t.placement);
+  return ['<option value="">None</option>', ...names.map(n => `<option value="${esc(n)}" ${n === t.placement ? 'selected' : ''}>${esc(n)} (${n in all ? `up to ${all[n]}` : 'missing'})</option>`)].join('');
+}
 function editToy(t) {
   const d = dialog(`<form method="dialog"><div class="dlg-head"><h3>${esc(t.name)}</h3><button type="button" class="x" data-r="0" aria-label="Close">✕</button></div>
     <div class="dlg-body">
       <label class="field"><span class="label">Name</span><input type="text" id="en" maxlength="40" value="${esc(t.name)}"></label>
       <label class="field"><span class="label">Highest level it may ever be given (0 to 20)</span><input type="number" id="em" min="0" max="20" value="${t.maxLevel}"></label>
+      <label class="field"><span class="label">Placement, which may limit it further</span><select id="ep">${placementOptions(t)}</select></label>
       <label class="row"><input type="checkbox" id="ea" ${t.autoConnect ? 'checked' : ''}> <span>Connect it by itself whenever it is switched on and in range, including when this program starts. It is always told to stop first.</span></label>
       <p class="fine">${esc(t.modelLabel)}. Address ${esc(t.address)}. Saved, so it is remembered next time.</p>
       <button type="button" class="btn" data-act="forget" style="justify-self:start">Forget this toy</button>
@@ -548,7 +592,11 @@ function editToy(t) {
       if (await ask(`Forget ${t.name}? It must be disconnected first.`, 'Forget')) { if (await run(() => api('DELETE', `/toys/${t.id}`), 'Forgotten.')) closeDlg(); } else editToy(t);
     }
   };
-  d.querySelector('form').onsubmit = async () => { await run(() => api('PATCH', `/toys/${t.id}`, { name: $('#en').value, maxLevel: +$('#em').value, autoConnect: $('#ea').checked }), 'Saved.'); };
+  d.querySelector('form').onsubmit = async () => {
+    const body = { name: $('#en').value, maxLevel: +$('#em').value, autoConnect: $('#ea').checked };
+    if ($('#ep').value !== (t.placement || '')) body.placement = $('#ep').value;
+    await run(() => api('PATCH', `/toys/${t.id}`, body), 'Saved.');
+  };
 }
 function closeDlg() { $$('dialog').forEach(d => d.open && d.close()); }
 
@@ -818,12 +866,16 @@ $('#btnSettings').onclick = async () => {
   const [set, paths] = await Promise.all([run(() => api('GET', '/settings')), run(() => api('GET', '/paths'))]); if (!set || set === true) return;
   const d = dialog(`<div class="dlg-head"><h3>Settings</h3><button type="button" class="x" data-r="0" aria-label="Close">✕</button></div><div class="dlg-body">
     <label class="field"><span class="label">Theme</span><select id="sTheme">${['system', 'light', 'dark'].map(v => `<option${set.ui.theme === v ? ' selected' : ''}>${v}</option>`).join('')}</select></label>
+    <label class="field"><span class="label">Fold a toy into the offline list after it has been offline for (minutes, 0 for never)</span><input type="number" id="sFold" min="0" max="10080" value="${set.ui.foldOfflineMins}"></label>
+    <label class="field"><span class="label">Reconnect a toy that has said nothing for this many seconds (6 to 120, 0 for off)</span><input type="number" id="sSilent" min="0" max="120" value="${set.safety.silentSecs}"></label>
+    <label class="field"><span class="label">Stop every toy if it is still silent after this many seconds, in all</span><input type="number" id="sEsc" min="11" max="600" value="${set.safety.escalateSecs}"></label>
+    <label class="row"><input type="checkbox" id="sOpen"${set.safety.allowOpenAccess ? ' checked' : ''}> <span>Let a session start even though the program can be reached from the network and has no access token</span></label>
     <label class="row"><input type="checkbox" id="sStop"${set.safety.stopOnStart ? ' checked' : ''}> <span>When the program starts, connect the saved toys that are set to connect by themselves, and stop them</span></label>
     <label class="row"><input type="checkbox" id="sAwake"${set.safety.keepAwake ? ' checked' : ''}> <span>Keep the computer awake while a toy is playing</span></label>
     <p class="fine">Listening on port ${set.port} (${set.bind.map(esc).join(', ')}). ${set.token ? 'An access token is set.' : 'There is no password: anyone who can reach this address can drive the toys.'} Port and addresses change in preferences.json and apply at the next start.</p>
     <p class="fine">Saved in ${esc(paths?.config || '')}</p></div>`);
   d.onclick = e => { if (e.target.closest('[data-r]')) d.close(); };
-  d.onchange = async () => { await run(() => api('PATCH', '/settings', { ui: { theme: $('#sTheme').value }, safety: { stopOnStart: $('#sStop').checked, keepAwake: $('#sAwake').checked } })); };
+  d.onchange = async () => { await run(() => api('PATCH', '/settings', { ui: { theme: $('#sTheme').value, foldOfflineMins: Math.max(0, Math.round(+$('#sFold').value || 0)) }, safety: { stopOnStart: $('#sStop').checked, keepAwake: $('#sAwake').checked, silentSecs: Math.max(0, Math.round(+$('#sSilent').value || 0)), escalateSecs: Math.max(0, Math.round(+$('#sEsc').value || 0)), allowOpenAccess: $('#sOpen').checked } })); };
 };
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') { stopAll(); return; }

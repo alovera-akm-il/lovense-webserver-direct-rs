@@ -7,8 +7,8 @@ Notes from one Mini Sex Machine (model code `FS`, firmware `04`) on Linux with
 BlueZ, driven by this server, December 2026. Other firmware versions may differ.
 Addresses are written as `AA:BB:CC:DD:EE:FF`; use your own.
 
-**The replies show that commands were accepted. How the machine moved at each
-level was not observed or measured.**
+**The replies show that commands were accepted. Its owner reports that it already
+moves at level 1. Its speed at each level was not measured.**
 
 ## At a glance
 
@@ -18,6 +18,7 @@ level was not observed or measured.**
 | Firmware tested | `04` |
 | Advertised service | `46530001-0023-4bd4-bbd5-a6920e4c5653` |
 | Outputs | One: thrust speed, levels 0–20 |
+| Lowest level that moves it | 1 (reported by the owner) |
 | Power | Mains, so the battery always reads 100 |
 | Pairing | Not needed |
 
@@ -89,7 +90,6 @@ then stopped. Each level was accepted and the link stayed up throughout.
 
 ## Not known yet
 
-- The lowest level that actually moves it.
 - Whether the speed keeps rising up to 20, and what the strokes per minute are.
 - **What it does when the Bluetooth link is lost.** Assume it keeps running: it is
   mains powered, so it will not run flat, and a stop command cannot reach it.

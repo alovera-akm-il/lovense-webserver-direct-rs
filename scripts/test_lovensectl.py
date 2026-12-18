@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -42,13 +43,13 @@ def free_port():
 class Server:
     """The real program with two simulated toys, for as long as the test class needs it."""
 
-    def __init__(self):
+    def __init__(self, bind="127.0.0.1"):
         self.dir = tempfile.mkdtemp(prefix="lovensectl-test-")
         self.port = free_port()
         self.url = "http://127.0.0.1:%d" % self.port
         self.proc = subprocess.Popen(
             [find_binary(), "--sim", "--config-dir", os.path.join(self.dir, "cfg"), "--log-dir", os.path.join(self.dir, "log"),
-             "--port", str(self.port), "--bind", "127.0.0.1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+             "--port", str(self.port), "--bind", bind], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         api = L.Client(self.url)
         for _ in range(100):
             try:
@@ -113,6 +114,10 @@ class Parsing(unittest.TestCase):
         for bad in ("alternate", ":30", "a:b", "a:30:x", "a:30:1:2"):
             with self.assertRaises(L.Usage, msg=bad):
                 L.parse_item(bad)
+
+    def test_fmt_ago(self):
+        self.assertEqual([L.fmt_ago(x) for x in (0, 40, 60, 3599, 3600, 4200, 172799, 172800, 400000)],
+                         ["0 s", "40 s", "1 min", "59 min", "1 h", "1 h 10 min", "47 h 59 min", "2 days", "4 days"])
 
     def test_fmt_time(self):
         self.assertEqual([L.fmt_time(x) for x in (0, 5, 65, 3600, 3725, None)], ["0:00", "0:05", "1:05", "1:00:00", "1:02:05", "0:00"])
@@ -812,6 +817,189 @@ class Holds(unittest.TestCase):
         code, _, err = self.cli("defer")
         self.assertEqual((code, "--yes" in err), (L.EXIT_USAGE, True), err)
         self.assertEqual(self.cli("--yes", "defer")[0], 0)
+
+class Safety(unittest.TestCase):
+    """The watchdog's settings, and the check before a session starts."""
+
+    def test_what_the_status_says_about_a_toy_that_has_gone_quiet(self):
+        toy = {"id": "e", "name": "Edger", "link": "connected", "model": "edge", "maxLevel": 20, "base": [0, 0]}
+        self.assertNotIn("NOT ANSWERING", L.toy_summary(dict(toy, watchdog={"state": "ok"})))
+        self.assertIn("NOT ANSWERING for 12 s, being reconnected", L.toy_summary(dict(toy, watchdog={"state": "reconnecting", "silentSecs": 12})))
+        self.assertIn("NOT ANSWERING for 31 s: SWITCH IT OFF with its own button", L.toy_summary(dict(toy, watchdog={"state": "emergency", "silentSecs": 31})))
+
+    def test_the_settings(self):
+        server = Server()
+        try:
+            api = L.Client(server.url)
+            cli = lambda *a: Holds.cli(types.SimpleNamespace(server=server), *a)  # noqa: E731
+            self.assertEqual((api.settings()["safety"]["silentSecs"], api.settings()["safety"]["escalateSecs"]), (10, 30))
+            self.assertIn("silentSecs set", cli("settings", "set", "silentSecs", "2")[1])
+            self.assertEqual(api.settings()["safety"]["silentSecs"], 6, "the server keeps it in range")
+            self.assertEqual(cli("settings", "set", "escalateSecs", "soon")[0], L.EXIT_USAGE)
+            self.assertEqual(api.settings()["log"], {"maxTotalMb": 100, "maxFileMb": 10})
+        finally:
+            server.stop()
+
+    def test_a_session_is_refused_while_the_program_is_open_to_the_network_with_no_token(self):
+        server = Server(bind="0.0.0.0")
+        try:
+            api = L.Client(server.url)
+            api.scan(1)
+            api.add_toy("SIM:00:00:00:00:02", "Hush2_17")
+            api.connect("hush2-17")
+            pat = next(p["slug"] for p in api.library("patterns") if "hush" in api.get("patterns", p["slug"])["toys"])
+            api.add_item("hush2-17", pat, 60)
+            cli = lambda *a: Holds.cli(types.SimpleNamespace(server=server), *a)  # noqa: E731
+            self.assertIn("warning: Starting is refused.", cli("status")[1])
+            code, out, err = cli("session", "start")
+            self.assertNotEqual(code, 0)
+            self.assertIn("settings set token", err)
+            self.assertEqual(cli("settings", "set", "allowOpenAccess", "on")[0], L.EXIT_USAGE, "it asks for --yes")
+            self.assertEqual(cli("settings", "set", "allowOpenAccess", "on", "--yes")[0], 0)
+            self.assertEqual(cli("session", "start")[0], 0)
+            cli("stop")
+            cli("settings", "set", "allowOpenAccess", "off")
+            self.assertNotEqual(cli("playlist", "play", "hush")[0], 0)
+        finally:
+            server.stop()
+
+
+class Offline(unittest.TestCase):
+    """A toy that has been offline for the set time is folded away on the page."""
+
+    def setUp(self):
+        self.server = Server()
+        self.api = api = L.Client(self.server.url)
+        api.scan(1)
+        api.add_toy("SIM:00:00:00:00:01", "Edger")
+        api.connect("edger")
+
+    def tearDown(self):
+        self.server.stop()
+
+    cli = Holds.cli
+
+    def test_the_time_is_a_setting_and_the_status_says_how_long(self):
+        self.assertEqual(self.api.settings()["ui"]["foldOfflineMins"], 60)
+        self.assertIn("foldOfflineMins set", self.cli("settings", "set", "foldOfflineMins", "0")[1])
+        self.assertEqual(self.api.settings()["ui"]["foldOfflineMins"], 0)
+        self.assertNotIn("offline", self.cli("status")[1])
+        self.api.disconnect("edger")
+        self.assertRegex(self.cli("status")[1], r"disconnected, offline \d+ s  max")
+
+    def test_switched_off_clears_a_warning_and_needs_a_toy(self):
+        code, out, err = self.cli("switched-off", "edger")
+        self.assertEqual((code, out), (0, "Edger is no longer thought to be running\n"), err)
+        self.assertEqual(self.cli("switched-off", "nobody")[0], L.EXIT_USAGE)
+
+
+class SessionNew(unittest.TestCase):
+    """A session written from the command line, without building it on the toys."""
+
+    def setUp(self):
+        self.server = Server()
+        self.api = api = L.Client(self.server.url)
+        api.scan(1)
+        api.add_toy("SIM:00:00:00:00:01", "Edger")
+        api.add_toy("SIM:00:00:00:00:02", "Hush2_17")
+        both = [p["slug"] for p in api.library("patterns") if {"edge", "hush"} <= set(api.get("patterns", p["slug"])["toys"])]
+        self.pat, self.other = both[0], both[1]
+
+    def tearDown(self):
+        self.server.stop()
+
+    cli = Holds.cli
+
+    def new(self, *more, name="Evening One", toy="edger", base="8"):
+        return self.cli("session", "new", name, "--toy", toy, "--base", base, *more)
+
+    def test_it_writes_the_file_and_touches_no_toy(self):
+        before = self.api.state()
+        code, out, err = self.new("--length", "1h", self.pat + ":45m", self.other + ":15m:-3")
+        self.assertEqual(code, 0, err)
+        self.assertIn("saved session evening-one for edger, 1:00:00", out)
+        saved = self.api.get("sessions", "evening-one")
+        self.assertEqual((saved["name"], saved["length"]), ("Evening One", 3600))
+        self.assertEqual(saved["toys"], [{"toy": "edger", "base": [8, 8], "mode": "loop", "items": [
+            {"pat": self.pat, "dur": 2700, "level": 0}, {"pat": self.other, "dur": 900, "level": -3}]}])
+        after = self.api.state()
+        for key in ("toys", "session"):
+            self.assertEqual(after[key], before[key], key)
+
+    def test_the_server_loads_what_was_written(self):
+        self.assertEqual(self.new(self.pat + ":30", base="5,3")[0], 0)
+        self.api.load_session("evening-one")
+        toy = self.api.toy("edger")
+        self.assertEqual((toy["base"], toy["activity"]), ([5, 3], "idle"))
+        self.assertEqual([i["pat"] for i in toy["playlist"]["items"]], [self.pat])
+
+    def test_an_existing_one_needs_replace_or_add(self):
+        item = self.pat + ":30"
+        self.assertEqual(self.new("--length", "10m", item)[0], 0)
+        self.assertIn("--replace", self.new(item)[2])
+        code, _, err = self.new("--add", item, toy="hush", base="4")
+        self.assertEqual(code, 0, err)
+        saved = self.api.get("sessions", "evening-one")
+        self.assertEqual(([t["toy"] for t in saved["toys"]], saved["length"]), (["edger", "hush2-17"], 600))
+        self.assertEqual(self.new("--add", item, base="2")[0], 0)
+        saved = self.api.get("sessions", "evening-one")
+        self.assertEqual({t["toy"]: t["base"] for t in saved["toys"]}, {"hush2-17": [4], "edger": [2, 2]})
+        self.assertEqual(self.new("--replace", item)[0], 0)
+        self.assertEqual([t["toy"] for t in self.api.get("sessions", "evening-one")["toys"]], ["edger"])
+
+    def test_a_placement_is_recorded_only_when_named(self):
+        self.api.set_placements({"inner": 13})
+        self.assertEqual(self.new("--placement", "inner", self.pat + ":30")[0], 0)
+        self.assertEqual(self.api.get("sessions", "evening-one")["toys"][0]["placement"], "inner")
+        self.assertIsNone(self.api.toy("edger")["placement"])
+
+    def test_what_it_refuses(self):
+        item = self.pat + ":30"
+        edge_only = next((p["slug"] for p in self.api.library("patterns") if "hush" not in self.api.get("patterns", p["slug"])["toys"]), None)
+        cases = [self.new("nonsense:30"), self.new(self.pat), self.new(), self.new(item, base="13"),
+                 self.new(item, base="1,2", toy="hush"), self.new("--placement", "nowhere", item),
+                 self.new("--add", item), self.new("--length", "9h", item), self.new(item, name="!!!")]
+        if edge_only:
+            cases.append(self.new(edge_only + ":30", toy="hush"))
+        for code, out, err in cases:
+            self.assertEqual(code, L.EXIT_USAGE, out + err)
+        self.assertEqual(self.api.library("sessions"), [])
+
+
+class Placements(unittest.TestCase):
+    """Where a toy is used caps it."""
+
+    def setUp(self):
+        self.server = Server()
+        self.api = api = L.Client(self.server.url)
+        api.scan(1)
+        api.add_toy("SIM:00:00:00:00:02", "Hush2_17")
+        api.connect("hush2-17")
+
+    def tearDown(self):
+        self.server.stop()
+
+    cli = Holds.cli
+
+    def test_a_placement_caps_the_toy_and_warns_about_items_over_it(self):
+        self.assertIn("no placements yet", self.cli("placements")[1])
+        self.assertIn("inner: up to level 6", self.cli("placements", "inner", "6")[1])
+        self.assertIn("at most level 6", self.cli("placement", "hush", "inner")[1])
+        self.assertIn("(Hush2_17)", self.cli("placements")[1])
+        self.assertIn("limited", self.cli("base", "hush", "9")[1])
+        self.assertEqual(self.api.toy("hush2-17")["base"], [6])
+        pat = next(p["slug"] for p in self.api.library("patterns") if "hush" in self.api.get("patterns", p["slug"])["toys"])
+        self.api.add_item("hush2-17", pat, 60, 4)
+        self.assertIn("warning: Hush2_17: item 1 asks for level 10", self.cli("status")[1])
+        self.assertIn("placement inner, up to level 6", self.cli("status")[1])
+        self.assertEqual(self.cli("placements", "inner", "none")[0], L.EXIT_FAILED)
+        self.assertIn("has no placement", self.cli("placement", "hush", "none")[1])
+        self.assertIn("inner removed", self.cli("placements", "inner", "none")[1])
+
+    def test_bad_values(self):
+        for argv in (("placements", "inner"), ("placements", "inner", "21"), ("placements", "inner", "50%"), ("placements", "gone", "none")):
+            self.assertEqual(self.cli(*argv)[0], L.EXIT_USAGE, argv)
+        self.assertNotEqual(self.cli("placement", "hush", "nowhere")[0], 0)
 
 
 if __name__ == "__main__":
