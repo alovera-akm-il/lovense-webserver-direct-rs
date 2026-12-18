@@ -47,6 +47,11 @@ struct Cli {
     /// ~/.denial/lovense-events.jsonl; "none" turns it off). Off with --sim unless given.
     #[arg(long, env = "LOVENSE_EVENTS_FILE")]
     events_file: Option<String>,
+    /// File that the placement of each toy that has one is written to, for an audit to read when a session starts (default
+    /// log.placementFile in preferences.json, `~/.denial/placement_session_metadata.json`; `none` turns it off; not used with
+    /// --sim unless this is given).
+    #[arg(long, env = "LOVENSE_PLACEMENT_FILE")]
+    placement_file: Option<String>,
     /// Which Bluetooth adapter to use: its address (AA:BB:..) or a name like hci0. Default: the first.
     #[arg(long, env = "LOVENSE_ADAPTER")]
     adapter: Option<String>,
@@ -168,12 +173,15 @@ async fn main() -> Result<()> {
     let lan_url = wifi.as_ref().filter(|w| listeners.iter().any(|(a, _)| a.ip().is_unspecified() || a.ip() == IpAddr::V4(w.ip))).map(|w| format!("http://{}:{}/", w.ip, prefs.port));
     let app = App::new(link, store);
     app.set_listening(listeners.iter().map(|(a, _)| a.ip()).collect());
-    let events_path = match cli.events_file.as_deref() {
+    // a file named on the command line wins, `none` turns it off, and a trial run (--sim) writes nothing unless told to
+    let resolve = |flag: Option<&str>, saved: &str| match flag {
         Some(p) if p.eq_ignore_ascii_case("none") => None,
         Some(p) => audit::expand_home(p),
         None if cli.sim => None,
-        None => audit::expand_home(&prefs.log.events_file),
+        None => audit::expand_home(saved),
     };
+    let events_path = resolve(cli.events_file.as_deref(), &prefs.log.events_file);
+    let placement_path = resolve(cli.placement_file.as_deref(), &prefs.log.placement_file);
     let events_note = match &events_path {
         Some(p) => {
             info!("recording Backoff, Defer and Cooldown in {}", p.display());
@@ -182,6 +190,11 @@ async fn main() -> Result<()> {
         None => "off".to_string(),
     };
     app.set_event_log(events_path);
+    match &placement_path {
+        Some(p) => info!("keeping each toy's placement in {} for the audit", p.display()),
+        None => info!("not writing a placement file"),
+    }
+    app.set_placement_file(placement_path);
     app.run();
     let router = api::router(app.clone());
     let mut servers = Vec::new();

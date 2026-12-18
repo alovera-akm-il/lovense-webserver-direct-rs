@@ -562,6 +562,46 @@ async fn a_placement_caps_its_toy_and_is_saved() {
 }
 
 #[tokio::test]
+async fn the_placement_of_each_toy_is_kept_in_a_file_for_the_audit() {
+    let h = H::new("placement-file").await;
+    h.connect_both().await;
+    let file = h.root.join("audit").join("placement_session_metadata.json");
+    let read = || -> Value { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
+    h.app.set_placement_file(Some(file.clone()));
+    assert_eq!(read(), json!({}), "written as soon as there is a file, and saying that no toy has a placement");
+
+    h.ok(Method::PATCH, "/placements", Some(json!({"inner": 13, "outer": 5}))).await;
+    assert_eq!(read(), json!({}), "a placement nobody is in is not in it");
+    h.ok(Method::PATCH, "/toys/edger", Some(json!({"placement": "inner"}))).await;
+    let app = h.app.clone();
+    let seen = || read() == json!({"edger": {"placement": "inner", "standing_max": 13}});
+    h.until("the file to follow the toy's edit", 3, &seen).await;
+    h.ok(Method::PATCH, "/toys/hush2-17", Some(json!({"placement": "outer"}))).await;
+    h.until("and the other toy", 3, || read() == json!({"edger": {"placement": "inner", "standing_max": 13}, "hush2-17": {"placement": "outer", "standing_max": 5}})).await;
+    // a limit that changes is followed
+    h.ok(Method::PATCH, "/placements", Some(json!({"inner": 9}))).await;
+    h.until("and a changed limit", 3, || read()["edger"]["standing_max"] == 9).await;
+
+    // a session starting writes it again, even though nothing changed
+    for id in ["edger", "hush2-17"] {
+        h.ok(Method::PUT, &format!("/toys/{id}/playlist"), Some(json!({"items": [{"pat": "steady", "dur": 60}]}))).await;
+    }
+    std::fs::write(&file, "stale").unwrap();
+    h.post("/session/start", json!({})).await;
+    assert_eq!(read()["edger"], json!({"placement": "inner", "standing_max": 9}));
+    // so does a playlist starting
+    h.post("/stop", json!({})).await;
+    std::fs::write(&file, "stale").unwrap();
+    h.ok(Method::POST, "/toys/edger/playlist/play", None).await;
+    assert_eq!(read()["hush2-17"], json!({"placement": "outer", "standing_max": 5}));
+
+    // a toy that is taken out of its placement leaves the file
+    h.ok(Method::PATCH, "/toys/hush2-17", Some(json!({"placement": ""}))).await;
+    h.until("the file to lose it", 3, || read().get("hush2-17").is_none() && read().get("edger").is_some()).await;
+    drop(app);
+}
+
+#[tokio::test]
 async fn an_offline_toy_says_how_long_and_can_be_marked_switched_off() {
     let h = H::new("offline").await;
     h.connect_both().await;
@@ -637,7 +677,7 @@ async fn the_watchdog_and_log_settings_are_kept_in_range() {
     let h = H::new("safety-settings").await;
     let s = h.get("/settings").await;
     assert_eq!((&s["safety"]["silentSecs"], &s["safety"]["escalateSecs"], &s["safety"]["allowOpenAccess"]), (&json!(10), &json!(30), &json!(false)));
-    assert_eq!(s["log"], json!({"maxTotalMb": 100, "maxFileMb": 10, "eventsFile": "~/.denial/lovense-events.jsonl"}), "the logs rotate and never take more than 100 MB");
+    assert_eq!(s["log"], json!({"maxTotalMb": 100, "maxFileMb": 10, "eventsFile": "~/.denial/lovense-events.jsonl", "placementFile": "~/.denial/placement_session_metadata.json"}), "the logs rotate and never take more than 100 MB");
     let set = |v: Value| h.ok(Method::PATCH, "/settings", Some(json!({"safety": v})));
     let s = set(json!({"silentSecs": 2})).await;
     assert_eq!((&s["safety"]["silentSecs"], &s["safety"]["escalateSecs"]), (&json!(6), &json!(30)), "a shorter silence than the probes allow is a slow reply");
@@ -717,6 +757,7 @@ async fn the_event_file_setting_is_kept_and_needs_a_restart() {
     let h = H::new("events-setting").await;
     let v = h.get("/settings").await;
     assert_eq!(v["log"]["eventsFile"], "~/.denial/lovense-events.jsonl");
+    assert_eq!(v["log"]["placementFile"], "~/.denial/placement_session_metadata.json");
     let v = h.ok(Method::PATCH, "/settings", Some(json!({"log": {"eventsFile": ""}}))).await;
     assert_eq!((v["log"]["eventsFile"].clone(), v["restartNeeded"].clone()), (json!(""), json!(true)));
 }

@@ -168,6 +168,34 @@ effect at once, also on a toy that is running.
 - The file is read at start and again before a change made through
   `PATCH /placements`, so restart the server after editing it by hand.
 
+### The placement file for the audit
+
+So that a compliance audit can check what a session asked of each toy against where
+the toy was, the server keeps one small file that always says where each toy is, in
+`log.placementFile` (default `~/.denial/placement_session_metadata.json`; empty
+turns it off; `--placement-file` overrides it for one run, `none` turns it off, and
+`--sim` writes nothing unless given one):
+
+```json
+{
+  "edger": { "placement": "internal-prostate", "standing_max": 13 },
+  "hush2-17": { "placement": "outer", "standing_max": 5 }
+}
+```
+
+The keys are toy ids and `standing_max` is the placement's limit in levels, not the
+toy's own `maxLevel`. A toy with no placement is left out, and a placement that
+`placements.json` no longer has is written as `standing_max` 0, as it is when levels
+are worked out. With no toy in a placement the file is `{}`, so an old answer cannot
+be mistaken for a current one.
+
+It is rewritten at start, whenever a toy's placement or a placement's limit changes
+(including by loading a session), and every time a session, a playlist or a `run`
+starts, even if nothing changed, so the file's own time says when the last one began.
+It is written whole and put in place in one step, so a reader never sees half of it.
+A write that fails is logged once and never holds up a toy. Nothing about it is
+history: for what was pressed, see the [event record](#backoff-defer-and-cooldown).
+
 ## Backoff, Defer and Cooldown
 
 Three buttons that ease a toy off for a while without touching its base levels or

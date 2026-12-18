@@ -853,7 +853,7 @@ class Safety(unittest.TestCase):
             self.assertIn("silentSecs set", cli("settings", "set", "silentSecs", "2")[1])
             self.assertEqual(api.settings()["safety"]["silentSecs"], 6, "the server keeps it in range")
             self.assertEqual(cli("settings", "set", "escalateSecs", "soon")[0], L.EXIT_USAGE)
-            self.assertEqual(api.settings()["log"], {"maxTotalMb": 100, "maxFileMb": 10, "eventsFile": "~/.denial/lovense-events.jsonl"})
+            self.assertEqual(api.settings()["log"], {"maxTotalMb": 100, "maxFileMb": 10, "eventsFile": "~/.denial/lovense-events.jsonl", "placementFile": "~/.denial/placement_session_metadata.json"})
             out = cli("settings", "set", "eventsFile", "/somewhere/else.jsonl")
             self.assertIn("eventsFile set", out[1])
             self.assertIn("restart the server", out[1])

@@ -98,6 +98,7 @@ pub struct App {
     listening: Mutex<Vec<std::net::IpAddr>>,
     /// Where each Backoff, Defer and Cooldown press is written down for an audit to read; off until told.
     audit: crate::audit::EventLog,
+    placement_file: crate::audit::PlacementFile,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -129,7 +130,7 @@ impl App {
         core.set_fold_after(store.prefs.ui.fold_offline_mins);
         core.set_watchdog(store.prefs.safety.silent_secs as f64, store.prefs.safety.escalate_secs as f64);
         let (events, _) = broadcast::channel(256);
-        let app = Arc::new(App { core: Mutex::new(core), store: Mutex::new(store), link, events, workers: Mutex::new(HashMap::new()), errors: Mutex::new(HashMap::new()), scan: Mutex::new(vec![]), awake: Mutex::new(Awake::default()), started: Instant::now(), reconnect_ms: std::sync::atomic::AtomicU64::new(RECONNECT_WAIT.as_millis() as u64), listening: Mutex::new(vec![]), audit: crate::audit::EventLog::off() });
+        let app = Arc::new(App { core: Mutex::new(core), store: Mutex::new(store), link, events, workers: Mutex::new(HashMap::new()), errors: Mutex::new(HashMap::new()), scan: Mutex::new(vec![]), awake: Mutex::new(Awake::default()), started: Instant::now(), reconnect_ms: std::sync::atomic::AtomicU64::new(RECONNECT_WAIT.as_millis() as u64), listening: Mutex::new(vec![]), audit: crate::audit::EventLog::off(), placement_file: crate::audit::PlacementFile::off() });
         app.refresh_library();
         app
     }
@@ -187,14 +188,16 @@ impl App {
         loop {
             iv.tick().await;
             let now = Instant::now();
-            let (fx, notices, rev, ws_rev, playing, tick_json, state_json) = {
+            let (fx, notices, rev, ws_rev, playing, tick_json, state_json, placed) = {
                 let mut c = lock(&self.core);
                 let fx = c.tick(now);
                 let notices = c.take_notices();
                 let rev = c.rev;
                 let send_tick = now.duration_since(last_tick_ev) >= Duration::from_millis(250);
-                (fx, notices, rev, c.ws_rev, c.is_playing_any(), send_tick.then(|| c.tick_json()), (rev != sent_rev).then(|| c.state_json()))
+                (fx, notices, rev, c.ws_rev, c.is_playing_any(), send_tick.then(|| c.tick_json()), (rev != sent_rev).then(|| c.state_json()), c.placement_metadata())
             };
+            // kept true to what is set now, whatever changed it (a toy's edit, the placements, a loaded session)
+            self.placement_file.write(&placed, false);
             self.dispatch(fx);
             for n in notices {
                 match n.level {
@@ -309,6 +312,18 @@ impl App {
     /// Where to write down what is pressed (Backoff, Defer, Cooldown); none turns it off.
     pub fn set_event_log(&self, path: Option<std::path::PathBuf>) {
         self.audit.set_path(path);
+    }
+
+    /// Where to keep the file that says which placement each toy is in; none turns it off. Written at once.
+    pub fn set_placement_file(&self, path: Option<std::path::PathBuf>) {
+        self.placement_file.set_path(path);
+        self.write_placement_file(true);
+    }
+
+    /// Writes the file, even if nothing changed when `force`: something is starting, and the file's time should say so.
+    fn write_placement_file(&self, force: bool) {
+        let now = lock(&self.core).placement_metadata();
+        self.placement_file.write(&now, force);
     }
 
     fn record_holds(&self, ended: bool, records: &[crate::engine::HoldRecord]) {
@@ -538,6 +553,7 @@ impl App {
     pub fn run_toy(&self, id: &str, levels: &[u8], secs: u32) -> Result<Value, ApiError> {
         self.check_exposure()?;
         let (applied, clamped) = lock(&self.core).run(id, levels, secs).map_err(|e| ApiError::from(e).with("toy", id))?;
+        self.write_placement_file(true);
         Ok(json!({"toy": id, "applied": applied, "clamped": clamped, "secs": secs}))
     }
 
@@ -699,6 +715,7 @@ impl App {
     pub fn play(&self, id: &str) -> Result<Value, ApiError> {
         self.check_exposure()?;
         lock(&self.core).play(id).map_err(|e| ApiError::from(e).with("toy", id))?;
+        self.write_placement_file(true);
         self.playlist_json(id)
     }
 
@@ -755,6 +772,7 @@ impl App {
     pub fn start_session(&self) -> Result<Value, ApiError> {
         self.check_exposure()?;
         lock(&self.core).start_session()?;
+        self.write_placement_file(true);
         Ok(self.session_json())
     }
 

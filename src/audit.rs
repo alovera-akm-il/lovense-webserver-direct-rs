@@ -81,6 +81,66 @@ impl EventLog {
     }
 }
 
+#[derive(Default)]
+struct FileState {
+    path: Option<PathBuf>,
+    /// What was last written to `path`, so that an unchanged answer is not written again.
+    last: Option<Value>,
+    reported: bool,
+}
+
+/// A small file that always says what is true now (unlike the event record, which only grows): the placement each toy is
+/// in, for an audit to read when a session starts. Written whole and put in place in one step, so a reader never sees half.
+#[derive(Default)]
+pub struct PlacementFile {
+    state: Mutex<FileState>,
+}
+
+impl PlacementFile {
+    pub fn off() -> Self {
+        Self::default()
+    }
+
+    pub fn set_path(&self, path: Option<PathBuf>) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.path = path;
+        s.last = None;
+        s.reported = false;
+    }
+
+    pub fn path(&self) -> Option<PathBuf> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).path.clone()
+    }
+
+    /// Writes `now` if it differs from what was last written, or whatever it is if `force` (a session is starting, and the
+    /// file's own time should say so). A failure is reported once and never holds anything up.
+    pub fn write(&self, now: &Value, force: bool) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(path) = s.path.clone() else { return };
+        if !force && s.last.as_ref() == Some(now) {
+            return;
+        }
+        let mut bytes = serde_json::to_vec_pretty(now).unwrap_or_else(|_| b"{}".to_vec());
+        bytes.push(b'\n');
+        let r = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| crate::config::atomic_write(&path, &bytes));
+        match r {
+            Ok(()) => {
+                s.last = Some(now.clone());
+                s.reported = false;
+            }
+            Err(e) if !s.reported => {
+                s.reported = true;
+                warn!("cannot write the placement file {}: {e}", path.display());
+            }
+            Err(_) => {}
+        }
+    }
+}
+
 /// `2026-12-17T20:49:34.946865+00:00`, the way Python writes `datetime.isoformat()` for UTC.
 pub fn iso_utc(t: SystemTime) -> String {
     let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
@@ -110,6 +170,51 @@ mod tests {
         let d = std::env::temp_dir().join(format!("lovense-audit-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn the_placement_file_says_what_is_true_and_is_written_again_only_when_it_changes_or_forced() {
+        let dir = scratch("placements");
+        let path = dir.join("nested").join("placement_session_metadata.json");
+        let f = PlacementFile::off();
+        let a = json!({"edger": {"placement": "inner", "standing_max": 13}});
+        f.write(&a, false);
+        assert!(!path.exists(), "nothing is written until there is a file to write");
+        f.set_path(Some(path.clone()));
+        f.write(&a, false);
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(), a);
+        // unchanged: left alone (a mark in the file would be gone if it were written again)
+        fs::write(&path, "marked").unwrap();
+        f.write(&a, false);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "marked");
+        f.write(&a, true);
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(), a, "forced: a session is starting");
+        // changed, to nothing at all: an empty object, so that an old answer cannot be mistaken for a current one
+        f.write(&json!({}), false);
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(), json!({}));
+        assert!(fs::read_to_string(&path).unwrap().ends_with('\n'));
+        // no half-written copy is left behind
+        let left: Vec<_> = fs::read_dir(path.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["placement_session_metadata.json"]);
+        f.set_path(None);
+        fs::remove_file(&path).unwrap();
+        f.write(&a, true);
+        assert!(!path.exists(), "off means off");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_placement_file_that_cannot_be_written_never_stops_anything() {
+        let dir = scratch("placements-fail");
+        fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("file");
+        fs::write(&blocker, "x").unwrap();
+        let f = PlacementFile::off();
+        f.set_path(Some(blocker.join("inside").join("p.json"))); // a folder cannot be made under a file
+        f.write(&json!({}), true);
+        f.write(&json!({}), true);
+        assert!(f.path().is_some());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

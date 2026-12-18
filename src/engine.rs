@@ -436,6 +436,19 @@ impl Core {
         Ok(())
     }
 
+    /// Where each toy that has a placement is being used and the limit of that placement, by toy id, in the shape an audit
+    /// reads: `{"edger": {"placement": "internal-prostate", "standing_max": 13}}`. A toy with no placement is left out; a
+    /// placement that `placements.json` no longer has is limit 0, as it is when working out levels.
+    pub fn placement_metadata(&self) -> Value {
+        let mut m = serde_json::Map::new();
+        for t in &self.toys {
+            if let Some(p) = &t.placement {
+                m.insert(t.id.clone(), json!({"placement": p, "standing_max": self.placements.get(p).copied().unwrap_or(0)}));
+            }
+        }
+        Value::Object(m)
+    }
+
     /// Says where a toy is being used, or that it is nowhere in particular.
     pub fn set_placement(&mut self, id: &str, placement: Option<String>) -> Result<(), EngineError> {
         let i = self.idx(id)?;

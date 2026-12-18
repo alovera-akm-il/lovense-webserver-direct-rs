@@ -131,6 +131,9 @@ pub struct LogConf {
     /// Where each Backoff, Defer and Cooldown press is recorded, one JSON line each, for an audit to read. A leading `~/`
     /// is the home folder; empty turns it off. Not used with `--sim` unless `--events-file` says so.
     pub events_file: String,
+    /// Where the placement of each toy that has one is written, for an audit to read at the start of a session. A leading `~/`
+    /// is the home folder; empty turns it off. Not used with `--sim` unless `--placement-file` says so.
+    pub placement_file: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -188,7 +191,7 @@ impl Default for Safety {
 }
 impl Default for LogConf {
     fn default() -> Self {
-        LogConf { max_total_mb: 100, max_file_mb: 10, events_file: "~/.denial/lovense-events.jsonl".into() }
+        LogConf { max_total_mb: 100, max_file_mb: 10, events_file: "~/.denial/lovense-events.jsonl".into(), placement_file: "~/.denial/placement_session_metadata.json".into() }
     }
 }
 

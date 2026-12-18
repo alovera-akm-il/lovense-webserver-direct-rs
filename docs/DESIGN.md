@@ -56,6 +56,11 @@ limit of the placement it is assigned to (`src/placement.rs`; routes and rules i
 - It fails closed: an unknown placement or an unreadable file means level 0.
 - Changing a placement cannot raise a held toy.
 - Items that ask for more than the cap are warned about, and held at it.
+- **The placement file** (`log.placementFile`, `~/.denial/placement_session_metadata.json`) keeps
+  `{toy id: {placement, standing_max}}` for each toy that has a placement, so the
+  compliance audit can check item levels against it when a session starts. It follows
+  every change and is rewritten each time a session, playlist or `run` starts
+  (`src/audit.rs`; see [API.md](API.md#the-placement-file-for-the-audit)).
 
 ## Backoff, Defer and Cooldown
 
@@ -184,7 +189,7 @@ one format to read; it has no comments):
              "link": "local", "address": "AA:BB:CC:DD:EE:FF", "autoConnect": true }],
   "links": [{ "id": "local", "kind": "bluez", "adapter": "" }],
   "safety": { "stopOnStart": true, "keepAwake": true, "silentSecs": 10, "escalateSecs": 30, "allowOpenAccess": false },
-  "log": { "maxTotalMb": 100, "maxFileMb": 10, "eventsFile": "~/.denial/lovense-events.jsonl" },
+  "log": { "maxTotalMb": 100, "maxFileMb": 10, "eventsFile": "~/.denial/lovense-events.jsonl", "placementFile": "~/.denial/placement_session_metadata.json" },
   "library": { "waveforms": [], "patterns": [], "playlists": [], "sessions": [] },
   "seededDefaults": true
 }
@@ -328,7 +333,7 @@ warn when a toy's charge looks too low for the time left.
 | `src/api.rs`, `src/error.rs` | The HTTP API and its event stream ([API.md](API.md)); the one error shape |
 | `src/logging.rs`, `src/net.rs` | Rotating logs (from the DG-LAB console); finding the Wi-Fi address |
 | `scripts/coyote_bridge.py` | Copies a Backoff, Defer or Cooldown pressed on the Coyote console to the toys |
-| `src/audit.rs` | The event record: one JSON line per Backoff, Defer or Cooldown, for an audit to read |
+| `src/audit.rs` | What an audit reads: the event record (one JSON line per Backoff, Defer, Cooldown or resume) and the placement file (where each toy is) |
 | `web/` | The page, built into the binary in release builds. It has no commands of its own: everything it does goes through the API |
 | `tests/api.rs` | The whole program with simulated toys, driven through HTTP as a script would |
 

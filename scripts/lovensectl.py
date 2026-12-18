@@ -1403,6 +1403,7 @@ SETTING_KEYS = {
     "allowOpenAccess": (("safety", "allowOpenAccess"), parse_bool),
     "maxTotalMb": (("log", "maxTotalMb"), int), "maxFileMb": (("log", "maxFileMb"), int),
     "eventsFile": (("log", "eventsFile"), str),
+    "placementFile": (("log", "placementFile"), str),
     "port": ((None, "port"), int), "bind": ((None, "bind"), lambda v: [x for x in re.split(r"[,\s]+", v) if x]),
     "token": ((None, "token"), lambda v: v or None),
 }
