@@ -202,9 +202,23 @@ impl Toy {
     }
 }
 
+/// A hold put on a toy, or ended early on it: which, and the levels it went from and to. The base is not touched by a
+/// hold, so it is given once.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoldRecord {
+    pub toy: String,
+    pub name: String,
+    pub kind: HoldKind,
+    pub base: Vec<u8>,
+    pub before: Vec<u8>,
+    pub after: Vec<u8>,
+}
+
 /// What a button press did.
 #[derive(Debug, Default)]
 pub struct Pressed {
+    /// What was done to each toy it now holds, for the record.
+    pub records: Vec<HoldRecord>,
     /// Toys the button now holds.
     pub held: Vec<String>,
     /// Toys left as they were, with the hold that is already on them.
@@ -930,6 +944,7 @@ impl Core {
                 out.effects.push(Effect::Stop { toy: t.id.clone() });
             }
             out.held.push(t.id.clone());
+            out.records.push(HoldRecord { toy: t.id.clone(), name: t.name.clone(), kind, base: t.base.clone(), before, after: t.levels_now(&settings) });
         }
         if !out.held.is_empty() {
             self.bump();
@@ -939,7 +954,7 @@ impl Core {
 
     /// Ends early whatever can be ended, on one toy or on all. A Defer or Cooldown starts its climb back; a Backoff goes to
     /// base, once it has been off long enough. Returns the toys that changed.
-    pub fn end_holds(&mut self, id: Option<&str>) -> Result<Vec<String>, EngineError> {
+    pub fn end_holds(&mut self, id: Option<&str>) -> Result<Vec<HoldRecord>, EngineError> {
         if let Some(id) = id {
             self.idx(id)?;
         }
@@ -950,8 +965,9 @@ impl Core {
                 continue;
             }
             let t = &mut self.toys[i];
-            ended.push(t.id.clone());
+            let before = t.levels_now(&settings);
             let Some(mut h) = t.hold.take() else { continue };
+            let kind = h.kind;
             if h.kind == HoldKind::Backoff {
                 t.at_base = t.pl.status != Status::Stopped;
             } else {
@@ -959,6 +975,7 @@ impl Core {
                 h.climb_from(from);
                 t.hold = Some(h);
             }
+            ended.push(HoldRecord { toy: t.id.clone(), name: t.name.clone(), kind, base: t.base.clone(), before, after: t.levels_now(&settings) });
         }
         if !ended.is_empty() {
             self.bump();

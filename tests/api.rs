@@ -580,7 +580,7 @@ async fn the_watchdog_and_log_settings_are_kept_in_range() {
     let h = H::new("safety-settings").await;
     let s = h.get("/settings").await;
     assert_eq!((&s["safety"]["silentSecs"], &s["safety"]["escalateSecs"], &s["safety"]["allowOpenAccess"]), (&json!(10), &json!(30), &json!(false)));
-    assert_eq!(s["log"], json!({"maxTotalMb": 100, "maxFileMb": 10}), "the logs rotate and never take more than 100 MB");
+    assert_eq!(s["log"], json!({"maxTotalMb": 100, "maxFileMb": 10, "eventsFile": "~/.denial/lovense-events.jsonl"}), "the logs rotate and never take more than 100 MB");
     let set = |v: Value| h.ok(Method::PATCH, "/settings", Some(json!({"safety": v})));
     let s = set(json!({"silentSecs": 2})).await;
     assert_eq!((&s["safety"]["silentSecs"], &s["safety"]["escalateSecs"]), (&json!(6), &json!(30)), "a shorter silence than the probes allow is a slow reply");
@@ -630,4 +630,36 @@ async fn nothing_starts_while_the_program_is_open_to_the_network_without_a_token
     // or there is a token
     h.app.store.lock().unwrap().prefs.token = Some("s3cret".into());
     assert!(h.app.start_session().is_ok());
+}
+
+#[tokio::test]
+async fn each_hold_pressed_or_ended_early_is_written_to_the_event_file() {
+    let h = H::new("events").await;
+    h.connect_both().await;
+    h.ok(Method::PUT, "/toys/edger/base", Some(json!({"levels": 10}))).await;
+    h.post("/holds", json!({"kind": "defer"})).await; // before there is a file: nothing is written
+    let file = h.root.join("audit").join("events.jsonl");
+    assert!(!file.exists(), "nothing is written until a file is set");
+    h.ok(Method::POST, "/holds/end", None).await;
+    h.app.set_event_log(Some(file.clone()));
+    h.post("/holds", json!({"kind": "cooldown"})).await;
+    h.post("/holds", json!({"kind": "cooldown"})).await; // already in effect: nothing more
+    h.post("/toys/edger/holds/end", json!({})).await;
+    let lines: Vec<Value> = std::fs::read_to_string(&file).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let seen: Vec<(String, String)> = lines.iter().map(|l| (l["event"].as_str().unwrap().into(), l["toy"].as_str().unwrap().into())).collect();
+    assert_eq!(seen, [("cooldown".into(), "edger".into()), ("cooldown".into(), "hush2-17".into()), ("cooldown_ended".into(), "edger".into())]);
+    assert_eq!(lines[0]["source"], "lovense-webserver-direct");
+    assert_eq!(lines[0]["name"], "Edger");
+    assert_eq!(lines[0]["base"], json!([10, 10]));
+    assert!(lines[0]["ts"].as_str().unwrap().ends_with("+00:00"));
+    assert!(lines[0]["levelBefore"].is_array() && lines[0]["levelAfter"].is_array());
+}
+
+#[tokio::test]
+async fn the_event_file_setting_is_kept_and_needs_a_restart() {
+    let h = H::new("events-setting").await;
+    let v = h.get("/settings").await;
+    assert_eq!(v["log"]["eventsFile"], "~/.denial/lovense-events.jsonl");
+    let v = h.ok(Method::PATCH, "/settings", Some(json!({"log": {"eventsFile": ""}}))).await;
+    assert_eq!((v["log"]["eventsFile"].clone(), v["restartNeeded"].clone()), (json!(""), json!(true)));
 }

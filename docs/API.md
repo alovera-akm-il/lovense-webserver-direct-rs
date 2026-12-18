@@ -190,6 +190,22 @@ item's offset); the waveform still shapes it.
 
 A press replies `{"kind": "...", "held": ["edger"], "kept": [{"toy": "hush2-17", "kind": "backoff"}]}`.
 
+**The record.** Each press, and each early end, is also appended as one JSON line
+to `log.eventsFile` (default `~/.denial/lovense-events.jsonl`; empty turns it off;
+`--events-file` overrides it for one run, and `--sim` writes nothing unless given
+one), for an audit to read. A press that changed nothing (`kept`) is not written,
+and neither is a hold that ran its time out. One line per toy:
+
+```json
+{"ts":"2026-12-17T21:10:03.512044+00:00","source":"lovense-webserver-direct","event":"defer","base":[8],"levelAfter":[16],"levelBefore":[18],"name":"Hush2_17","toy":"hush2-17"}
+```
+
+`event` is `backoff`, `defer` or `cooldown` for a press and `backoff_ended`,
+`defer_ended` or `cooldown_ended` for an early end. A hold does not change the
+base, so `base` is given once; `levelBefore` and `levelAfter` are what the toy was
+being sent just before and just after. A write that fails is logged once and
+never holds up a toy.
+
 - **Pressing what is already in effect does nothing**, and the time is not started
   again. A stronger button takes over (Backoff over Cooldown over Defer); a weaker
   one does nothing. Those toys are listed in `kept`.

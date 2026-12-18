@@ -10,6 +10,7 @@ use clap::Parser;
 use lovense_webserver_direct::{
     api,
     app::App,
+    audit,
     config::ConfigDir,
     link::{ToyLink, sim::SimLink},
     logging::RotatingLog,
@@ -39,9 +40,13 @@ struct Cli {
     /// Address to listen on; repeat for several (default 0.0.0.0, every network interface). "wifi" means the Wi-Fi interface's address, "loopback" this computer only.
     #[arg(long)]
     bind: Vec<String>,
-    /// Where the log files go (default ~/.logs/lovense-webserver-direct). They rotate and never take more than 500 MB in all.
+    /// Where the log files go (default ~/.logs/lovense-webserver-direct). They rotate and never take more than 100 MB in all (log.maxTotalMb).
     #[arg(long, env = "LOVENSE_LOG_DIR")]
     log_dir: Option<PathBuf>,
+    /// File that each Backoff, Defer and Cooldown press is written to, one JSON line each (default log.eventsFile in preferences.json,
+    /// ~/.denial/lovense-events.jsonl; "none" turns it off). Off with --sim unless given.
+    #[arg(long, env = "LOVENSE_EVENTS_FILE")]
+    events_file: Option<String>,
     /// Which Bluetooth adapter to use: its address (AA:BB:..) or a name like hci0. Default: the first.
     #[arg(long, env = "LOVENSE_ADAPTER")]
     adapter: Option<String>,
@@ -163,6 +168,20 @@ async fn main() -> Result<()> {
     let lan_url = wifi.as_ref().filter(|w| listeners.iter().any(|(a, _)| a.ip().is_unspecified() || a.ip() == IpAddr::V4(w.ip))).map(|w| format!("http://{}:{}/", w.ip, prefs.port));
     let app = App::new(link, store);
     app.set_listening(listeners.iter().map(|(a, _)| a.ip()).collect());
+    let events_path = match cli.events_file.as_deref() {
+        Some(p) if p.eq_ignore_ascii_case("none") => None,
+        Some(p) => audit::expand_home(p),
+        None if cli.sim => None,
+        None => audit::expand_home(&prefs.log.events_file),
+    };
+    let events_note = match &events_path {
+        Some(p) => {
+            info!("recording Backoff, Defer and Cooldown in {}", p.display());
+            p.display().to_string()
+        }
+        None => "off".to_string(),
+    };
+    app.set_event_log(events_path);
     app.run();
     let router = api::router(app.clone());
     let mut servers = Vec::new();
@@ -184,6 +203,7 @@ async fn main() -> Result<()> {
     }
     println!("  Saved  {}", dir.root.display());
     println!("  Logs   {log_note}");
+    println!("  Events {events_note}");
     println!();
 
     shutdown_signal().await;

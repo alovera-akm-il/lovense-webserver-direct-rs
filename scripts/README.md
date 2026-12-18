@@ -243,7 +243,7 @@ Kinds: `waveforms`, `patterns`, `playlists`, `sessions`.
 | Command | Does |
 |---|---|
 | `settings show` | The settings |
-| `settings set KEY VALUE` | Changes one and saves it. Keys: `theme`, `libDur`, `foldOfflineMins` (minutes a toy may be offline before the page folds it away; `0` never), `stopOnStart`, `keepAwake`, `silentSecs` (seconds a connected toy may say nothing before it is reconnected; 0 is off), `escalateSecs` (seconds in all before every toy is stopped), `allowOpenAccess` (needs `--yes`), `maxTotalMb`, `maxFileMb`, `port`, `bind`, `token`. On/off keys take `on` or `off`; `bind` takes a comma list (and needs `--yes`); an empty `token` removes it. `port`, `bind` and `maxTotalMb`/`maxFileMb` need a restart of the server, and it says so |
+| `settings set KEY VALUE` | Changes one and saves it. Keys: `theme`, `libDur`, `foldOfflineMins` (minutes a toy may be offline before the page folds it away; `0` never), `stopOnStart`, `keepAwake`, `silentSecs` (seconds a connected toy may say nothing before it is reconnected; 0 is off), `escalateSecs` (seconds in all before every toy is stopped), `allowOpenAccess` (needs `--yes`), `maxTotalMb`, `maxFileMb`, `eventsFile` (where each Backoff, Defer and Cooldown is written down; empty is off), `port`, `bind`, `token`. On/off keys take `on` or `off`; `bind` takes a comma list (and needs `--yes`); an empty `token` removes it. `port`, `bind`, `maxTotalMb`/`maxFileMb` and `eventsFile` need a restart of the server, and it says so |
 
 ### Waiting
 

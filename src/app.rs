@@ -65,6 +65,8 @@ pub struct App {
     reconnect_ms: std::sync::atomic::AtomicU64,
     /// The addresses the program is listening on, set by `main`; empty until it is (as in most tests).
     listening: Mutex<Vec<std::net::IpAddr>>,
+    /// Where each Backoff, Defer and Cooldown press is written down for an audit to read; off until told.
+    audit: crate::audit::EventLog,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -96,7 +98,7 @@ impl App {
         core.set_fold_after(store.prefs.ui.fold_offline_mins);
         core.set_watchdog(store.prefs.safety.silent_secs as f64, store.prefs.safety.escalate_secs as f64);
         let (events, _) = broadcast::channel(256);
-        let app = Arc::new(App { core: Mutex::new(core), store: Mutex::new(store), link, events, workers: Mutex::new(HashMap::new()), errors: Mutex::new(HashMap::new()), scan: Mutex::new(vec![]), awake: Mutex::new(Awake::default()), started: Instant::now(), reconnect_ms: std::sync::atomic::AtomicU64::new(RECONNECT_WAIT.as_millis() as u64), listening: Mutex::new(vec![]) });
+        let app = Arc::new(App { core: Mutex::new(core), store: Mutex::new(store), link, events, workers: Mutex::new(HashMap::new()), errors: Mutex::new(HashMap::new()), scan: Mutex::new(vec![]), awake: Mutex::new(Awake::default()), started: Instant::now(), reconnect_ms: std::sync::atomic::AtomicU64::new(RECONNECT_WAIT.as_millis() as u64), listening: Mutex::new(vec![]), audit: crate::audit::EventLog::off() });
         app.refresh_library();
         app
     }
@@ -268,6 +270,19 @@ impl App {
     }
 
     // ---- reading ----
+
+    /// Where to write down what is pressed (Backoff, Defer, Cooldown); none turns it off.
+    pub fn set_event_log(&self, path: Option<std::path::PathBuf>) {
+        self.audit.set_path(path);
+    }
+
+    fn record_holds(&self, ended: bool, records: &[crate::engine::HoldRecord]) {
+        for r in records {
+            let word = r.kind.label().to_lowercase();
+            let event = if ended { format!("{word}_ended") } else { word };
+            self.audit.record(&event, json!({"toy": r.toy, "name": r.name, "base": r.base, "levelBefore": r.before, "levelAfter": r.after}));
+        }
+    }
 
     /// Tells the program what it is listening on, so that it can say whether anything beyond this computer can reach it.
     pub fn set_listening(&self, addrs: Vec<std::net::IpAddr>) {
@@ -486,6 +501,7 @@ impl App {
     /// Puts a button on one toy, or on every connected toy.
     pub fn press_hold(&self, kind: HoldKind, id: Option<&str>) -> Result<Value, ApiError> {
         let p = lock(&self.core).press_hold(kind, id)?;
+        self.record_holds(false, &p.records);
         self.dispatch(p.effects);
         if !p.held.is_empty() {
             info!("{}: {}", kind.label(), p.held.join(", "));
@@ -495,7 +511,9 @@ impl App {
     }
 
     pub fn end_holds(&self, id: Option<&str>) -> Result<Value, ApiError> {
-        let ended = lock(&self.core).end_holds(id)?;
+        let records = lock(&self.core).end_holds(id)?;
+        self.record_holds(true, &records);
+        let ended: Vec<String> = records.into_iter().map(|r| r.toy).collect();
         if !ended.is_empty() {
             info!("ended early on {}", ended.join(", "));
         }

@@ -184,7 +184,7 @@ one format to read; it has no comments):
              "link": "local", "address": "AA:BB:CC:DD:EE:FF", "autoConnect": true }],
   "links": [{ "id": "local", "kind": "bluez", "adapter": "" }],
   "safety": { "stopOnStart": true, "keepAwake": true, "silentSecs": 10, "escalateSecs": 30, "allowOpenAccess": false },
-  "log": { "maxTotalMb": 100, "maxFileMb": 10 },
+  "log": { "maxTotalMb": 100, "maxFileMb": 10, "eventsFile": "~/.denial/lovense-events.jsonl" },
   "library": { "waveforms": [], "patterns": [], "playlists": [], "sessions": [] },
   "seededDefaults": true
 }
@@ -294,6 +294,12 @@ warn when a toy's charge looks too low for the time left.
   never holds more than 100 MB, including files from earlier runs. Both limits are
   settings (`log.maxFileMb`, `log.maxTotalMb`). The watchdog's steps, a refused
   start and a change to `allowOpenAccess` are all logged.
+- **The event record** (`src/audit.rs`) is separate from the logs: each Backoff,
+  Defer or Cooldown pressed, or ended early, is appended as one JSON line to
+  `log.eventsFile` (`~/.denial/lovense-events.jsonl`), in the shape of the other
+  files there, so that the compliance audit can read what was asked of the toys.
+  It is never rotated or trimmed. It is off with `--sim`, so that a trial run
+  cannot put made-up events in a real audit.
 
 ## Program layout
 
@@ -312,6 +318,7 @@ warn when a toy's charge looks too low for the time left.
 | `src/awake.rs` | The sleep inhibitor, held while a toy plays |
 | `src/api.rs`, `src/error.rs` | The HTTP API and its event stream ([API.md](API.md)); the one error shape |
 | `src/logging.rs`, `src/net.rs` | Rotating logs (from the DG-LAB console); finding the Wi-Fi address |
+| `src/audit.rs` | The event record: one JSON line per Backoff, Defer or Cooldown, for an audit to read |
 | `web/` | The page, built into the binary in release builds. It has no commands of its own: everything it does goes through the API |
 | `tests/api.rs` | The whole program with simulated toys, driven through HTTP as a script would |
 

@@ -1,5 +1,6 @@
 pub mod api;
 pub mod app;
+pub mod audit;
 pub mod awake;
 pub mod config;
 pub mod defaults;

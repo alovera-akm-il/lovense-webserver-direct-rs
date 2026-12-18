@@ -100,6 +100,9 @@ pub struct Safety {
 pub struct LogConf {
     pub max_total_mb: u64,
     pub max_file_mb: u64,
+    /// Where each Backoff, Defer and Cooldown press is recorded, one JSON line each, for an audit to read. A leading `~/`
+    /// is the home folder; empty turns it off. Not used with `--sim` unless `--events-file` says so.
+    pub events_file: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -157,7 +160,7 @@ impl Default for Safety {
 }
 impl Default for LogConf {
     fn default() -> Self {
-        LogConf { max_total_mb: 100, max_file_mb: 10 }
+        LogConf { max_total_mb: 100, max_file_mb: 10, events_file: "~/.denial/lovense-events.jsonl".into() }
     }
 }
 

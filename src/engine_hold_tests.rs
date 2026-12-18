@@ -85,7 +85,7 @@ impl Rig {
         p
     }
     fn end(&mut self) -> Vec<String> {
-        let v = self.c.end_holds(None).unwrap();
+        let v = self.c.end_holds(None).unwrap().into_iter().map(|r| r.toy).collect();
         self.run(0.1);
         v
     }
@@ -503,4 +503,18 @@ fn a_session_keeps_the_settings() {
     r.settings(|s| s.amount = 1);
     r.c.load_session(&saved);
     assert_eq!((r.c.holds.dir, r.c.holds.amount), (Side::Above, 4));
+}
+
+#[test]
+fn a_press_and_an_early_end_are_described_for_the_record() {
+    let mut r = Rig::hush();
+    let p = r.press(HoldKind::Defer);
+    assert_eq!(p.records, [HoldRecord { toy: "h".into(), name: "H".into(), kind: HoldKind::Defer, base: vec![8], before: vec![18], after: vec![16] }]);
+    assert!(r.press(HoldKind::Defer).records.is_empty(), "pressing what is already in effect records nothing");
+    let ended = r.c.end_holds(None).unwrap();
+    assert_eq!(ended.len(), 1);
+    assert_eq!((ended[0].kind, ended[0].toy.as_str(), ended[0].base.clone(), ended[0].before.clone()), (HoldKind::Defer, "h", vec![8], vec![16]));
+    assert!(r.c.end_holds(None).unwrap().is_empty(), "nothing is left to end");
+    let p = r.press(HoldKind::Backoff);
+    assert_eq!((p.records[0].kind, p.records[0].after.clone()), (HoldKind::Backoff, vec![0]));
 }
