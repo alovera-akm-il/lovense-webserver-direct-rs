@@ -88,12 +88,56 @@ then stopped. Each level was accepted and the link stayed up throughout.
 - A pattern runs on it only if the pattern lists `machine`. Uploaded and new
   patterns do not list it until someone ticks it.
 
+## When the Bluetooth link is lost
+
+Tested three times, in December 2026, with the owner watching it. The first test
+ran it alternating level 3 (5 s) and level 7 (5 s), and the link was cut from the
+computer (the device blocked, then disconnected through BlueZ) 3.5 s into a
+level 7 phase. **The owner saw it stop.** Nothing was sent to it after the
+link went. The server noticed at once, and still warns that the toy "may still
+be running", which was too cautious for this one.
+
+A second test cut the link from the radio side: the computer's Bluetooth
+adapter was powered off 3.5 s into a level 7 phase and kept off for 30 s, which
+is closer to a real signal drop (nothing is closed cleanly). The server noticed
+within a second, and nothing was sent to the machine while the radio was off.
+**The owner saw it stop.** With the radio switched back on it reconnected by
+itself 8 s later, with nobody touching it, and was idle: the server sends a stop
+on every connect and does not restart the pattern that was running. No power
+cycle was needed.
+
+The same test was run a third time, and this time a new command (level 3 for
+5 s) was sent after it reconnected. Reconnecting took 39 s that time, against
+8 s the time before, so the recovery time varies and nothing here promises a
+number. The owner saw it stay still from the reconnect until the new command,
+then run for about 5 s and stop. So after a drop it takes commands again with
+no power cycle and nobody touching it, and it only runs what is sent after
+the reconnect.
+
+(Two earlier runs of this test had the adapter powered on again within about
+a second by another program on the same computer, so the link came back
+after 6 s and the stop the server sent on reconnecting could not be told apart
+from the machine stopping by itself. They are not counted here.)
+
+After the first test (closed from the computer's side, with the device then
+blocked in BlueZ) it was out of reach for about six minutes. That is probably
+BlueZ forgetting the device after the block, not the machine, but it was not
+proven.
+
+How long it took to stop was bounded by comparing the time the server logged
+the link lost with the time the owner's "it stopped" message was sent: 4.6 s in
+one run and 1.6 s in the other. So it stops within about 1.6 s of the link
+going, at the latest. That bound includes the owner's reaction and typing, so
+the true time is shorter; it is not a measured stop time.
+
+Not measured: what it does when it is powered off or goes out of range.
+
 ## Not known yet
 
 - Whether the speed keeps rising up to 20, and what the strokes per minute are.
-- **What it does when the Bluetooth link is lost.** Assume it keeps running: it is
-  mains powered, so it will not run flat, and a stop command cannot reach it.
-  Keep its power switch or plug within reach. (One Edge 2 did keep vibrating
-  after [losing its link](edge2.md#third-live-run).)
+- Whether it always stops when the link is lost (see the section above: it did,
+  all three times it was tested). Keep its power switch or plug within reach anyway: it is mains
+  powered, a stop command cannot reach it without a link, and one Edge 2 did keep
+  vibrating after [losing its link](edge2.md#third-live-run).
 - Range. The only readings are the ones above, taken with the machine in one place
   near the built-in Intel AX201 adapter.
