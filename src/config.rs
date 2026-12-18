@@ -18,6 +18,10 @@ use crate::model::{LEVEL_MAX, Model};
 
 pub const APP: &str = "lovense-webserver-direct";
 pub const DEFAULT_PORT: u16 = 4100;
+/// The shortest silence the watchdog accepts, in seconds.
+pub const MIN_SILENT_SECS: u32 = 6;
+/// The longest a toy may be offline before it is folded away: a week.
+pub const MAX_FOLD_MINS: u32 = 7 * 24 * 60;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -45,6 +49,8 @@ pub struct Prefs {
 pub struct Ui {
     pub theme: String,
     pub lib_dur: u32,
+    /// Minutes a toy may be offline before the page folds it away; 0 means never.
+    pub fold_offline_mins: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -62,6 +68,9 @@ pub struct ToyConf {
     /// Connect at start and reconnect when the link drops.
     #[serde(default = "yes")]
     pub auto_connect: bool,
+    /// Where the toy is being used: a name in `placements.json`, whose limit caps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -78,6 +87,12 @@ pub struct LinkConf {
 pub struct Safety {
     pub stop_on_start: bool,
     pub keep_awake: bool,
+    /// Seconds a connected toy may go without answering before the program reconnects it; 0 turns the watchdog off.
+    pub silent_secs: u32,
+    /// Seconds without an answer, in all, before a toy that was running is treated as an emergency and every toy is stopped.
+    pub escalate_secs: u32,
+    /// Allows a session to start while the program listens beyond this computer and no access token is set.
+    pub allow_open_access: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -132,17 +147,17 @@ impl Default for Prefs {
 }
 impl Default for Ui {
     fn default() -> Self {
-        Ui { theme: "system".into(), lib_dur: 30 }
+        Ui { theme: "system".into(), lib_dur: 30, fold_offline_mins: 60 }
     }
 }
 impl Default for Safety {
     fn default() -> Self {
-        Safety { stop_on_start: true, keep_awake: true }
+        Safety { stop_on_start: true, keep_awake: true, silent_secs: 10, escalate_secs: 30, allow_open_access: false }
     }
 }
 impl Default for LogConf {
     fn default() -> Self {
-        LogConf { max_total_mb: 500, max_file_mb: 20 }
+        LogConf { max_total_mb: 100, max_file_mb: 10 }
     }
 }
 
@@ -161,6 +176,12 @@ impl Prefs {
             self.ui.theme = "system".into();
         }
         self.ui.lib_dur = self.ui.lib_dur.clamp(5, 600);
+        self.ui.fold_offline_mins = self.ui.fold_offline_mins.min(MAX_FOLD_MINS);
+        // the program asks every toy something every few seconds, so a shorter silence than this is only a slow reply
+        if self.safety.silent_secs != 0 {
+            self.safety.silent_secs = self.safety.silent_secs.clamp(MIN_SILENT_SECS, 120);
+        }
+        self.safety.escalate_secs = self.safety.escalate_secs.clamp(self.safety.silent_secs + 5, 600);
         self.log.max_total_mb = self.log.max_total_mb.clamp(10, 5000);
         self.log.max_file_mb = self.log.max_file_mb.clamp(1, self.log.max_total_mb / 2);
         if self.token.as_deref().is_some_and(str::is_empty) {
@@ -198,6 +219,9 @@ impl ConfigDir {
     }
     pub fn prefs_path(&self) -> PathBuf {
         self.root.join("preferences.json")
+    }
+    pub fn placements_path(&self) -> PathBuf {
+        self.root.join("placements.json")
     }
     pub fn workspace_path(&self) -> PathBuf {
         self.root.join("workspace.json")

@@ -23,6 +23,8 @@ struct SimToy {
     events: Option<mpsc::UnboundedSender<LinkEvent>>,
     /// Every command it was sent, in order.
     log: Vec<String>,
+    /// Connected, but hung: it neither answers nor does what it is told, and carries on as it was.
+    mute: bool,
 }
 
 #[derive(Default)]
@@ -39,7 +41,7 @@ pub struct SimHandle {
 impl SimHandle {
     pub fn add(&self, address: &str, name: &str, model: Model) {
         let n = model.motors();
-        self.w.lock().unwrap().toys.insert(address.to_string(), SimToy { name: name.into(), model, battery: 80, levels: vec![0; n], away: false, events: None, log: vec![] });
+        self.w.lock().unwrap().toys.insert(address.to_string(), SimToy { name: name.into(), model, battery: 80, levels: vec![0; n], away: false, events: None, log: vec![], mute: false });
     }
     /// What the toy is doing now.
     pub fn levels(&self, address: &str) -> Vec<u8> {
@@ -60,6 +62,12 @@ impl SimHandle {
             if let Some(tx) = t.events.take() {
                 let _ = tx.send(LinkEvent::Lost);
             }
+        }
+    }
+    /// The toy stays connected but hangs: it stops answering and ignores what it is told. `false` brings it back.
+    pub fn mute(&self, address: &str, on: bool) {
+        if let Some(t) = self.w.lock().unwrap().toys.get_mut(address) {
+            t.mute = on;
         }
     }
     /// It is back in range (still doing what it was doing).
@@ -101,6 +109,9 @@ impl Conn for SimConn {
                 return Err("the link is down".into());
             }
             t.log.push(data.to_string());
+            if t.mute {
+                return Ok(());
+            }
             let reply = match data.trim_end_matches(';') {
                 "DeviceType" => format!("{}:243:AABBCCDDEEFF;", match t.model { Model::Edge => "P", Model::Hush => "Z", Model::Machine => "FS" }),
                 "Battery" => format!("{};", t.battery),

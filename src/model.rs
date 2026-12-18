@@ -124,6 +124,9 @@ pub struct Playlist {
 pub struct SessionToy {
     pub toy: String,
     pub base: Vec<u8>,
+    /// Where the toy was being used; absent if the session was saved without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<String>,
     #[serde(default)]
     pub mode: Mode,
     #[serde(default)]

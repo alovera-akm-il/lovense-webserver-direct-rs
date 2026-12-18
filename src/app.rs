@@ -24,6 +24,7 @@ use crate::{
     hold::{HoldKind, HoldSettings},
     link::{Found, LinkEvent, ToyLink},
     model::*,
+    placement::{self, Placements},
     protocol::{self, Reply},
     store::{Kind, Store},
     upload,
@@ -39,6 +40,8 @@ pub struct Ev {
 enum WCmd {
     /// Stop now. The answer says whether the toy took it.
     Stop(Option<oneshot::Sender<bool>>),
+    /// The toy has stopped answering: drop the link and connect again.
+    Reconnect,
 }
 
 struct Worker {
@@ -60,6 +63,8 @@ pub struct App {
     awake: Mutex<Awake>,
     pub started: Instant,
     reconnect_ms: std::sync::atomic::AtomicU64,
+    /// The addresses the program is listening on, set by `main`; empty until it is (as in most tests).
+    listening: Mutex<Vec<std::net::IpAddr>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -71,17 +76,27 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const RECONNECT_WAIT: Duration = Duration::from_secs(5);
 /// Connection attempts, a second apart, before `connect` reports failure (the toy keeps trying in the background).
 const QUICK_TRIES: u32 = 3;
-const BATTERY_EVERY: Duration = Duration::from_secs(30);
+/// How often each connected toy is asked for its battery. The answer is also how the watchdog knows it is still there.
+const PROBE_EVERY: Duration = Duration::from_secs(3);
 
 impl App {
     /// Builds the program around a link and a store. Nothing is started, and no toy is touched, until `run` is called.
     pub fn new(link: Arc<dyn ToyLink>, store: Store) -> Arc<App> {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7);
         let mut core = Core::new(&store.prefs.toys, seed);
+        // before the workspace, so that what it restores is capped
+        match placement::load(&store.dir.placements_path()) {
+            Ok(p) => {
+                let _ = core.set_placements(p);
+            }
+            Err(e) => warn!("placements.json cannot be read ({e}); toys with a placement are held at level 0"),
+        }
         core.restore(&store.load_workspace());
         core.holds = store.prefs.holds;
+        core.set_fold_after(store.prefs.ui.fold_offline_mins);
+        core.set_watchdog(store.prefs.safety.silent_secs as f64, store.prefs.safety.escalate_secs as f64);
         let (events, _) = broadcast::channel(256);
-        let app = Arc::new(App { core: Mutex::new(core), store: Mutex::new(store), link, events, workers: Mutex::new(HashMap::new()), errors: Mutex::new(HashMap::new()), scan: Mutex::new(vec![]), awake: Mutex::new(Awake::default()), started: Instant::now(), reconnect_ms: std::sync::atomic::AtomicU64::new(RECONNECT_WAIT.as_millis() as u64) });
+        let app = Arc::new(App { core: Mutex::new(core), store: Mutex::new(store), link, events, workers: Mutex::new(HashMap::new()), errors: Mutex::new(HashMap::new()), scan: Mutex::new(vec![]), awake: Mutex::new(Awake::default()), started: Instant::now(), reconnect_ms: std::sync::atomic::AtomicU64::new(RECONNECT_WAIT.as_millis() as u64), listening: Mutex::new(vec![]) });
         app.refresh_library();
         app
     }
@@ -196,6 +211,11 @@ impl App {
                         let _ = x.cmd.send(WCmd::Stop(None));
                     }
                 }
+                Effect::Reconnect { toy } => {
+                    if let Some(x) = w.get(&toy) {
+                        let _ = x.cmd.send(WCmd::Reconnect);
+                    }
+                }
             }
         }
     }
@@ -249,8 +269,45 @@ impl App {
 
     // ---- reading ----
 
+    /// Tells the program what it is listening on, so that it can say whether anything beyond this computer can reach it.
+    pub fn set_listening(&self, addrs: Vec<std::net::IpAddr>) {
+        *lock(&self.listening) = addrs;
+    }
+
+    /// The addresses beyond this computer that the program listens on, and whether a session may start with them open:
+    /// it needs an access token, or `safety.allowOpenAccess`.
+    fn exposure(&self) -> (Vec<String>, bool) {
+        let open: Vec<String> = lock(&self.listening).iter().filter(|a| !a.is_loopback()).map(|a| a.to_string()).collect();
+        let s = lock(&self.store);
+        let covered = s.prefs.token.is_some() || s.prefs.safety.allow_open_access;
+        (open, covered)
+    }
+
+    fn exposure_text(open: &[String]) -> String {
+        format!("The program listens beyond this computer ({}) and no access token is set, so anyone who can reach it could drive the toys. Set a token (lovensectl.py settings set token SECRET), listen only on this computer (settings set bind loopback --yes), or allow it (settings set allowOpenAccess on --yes).", open.join(", "))
+    }
+
+    /// The check before anything that starts a toy moving: refused if the program can be reached from beyond this computer
+    /// and nothing protects it.
+    fn check_exposure(&self) -> Result<(), ApiError> {
+        let (open, covered) = self.exposure();
+        if open.is_empty() || covered {
+            return Ok(());
+        }
+        warn!("refused to start a toy: listening on {} with no access token", open.join(", "));
+        Err(ApiError::new(StatusCode::CONFLICT, "open_network", Self::exposure_text(&open)).with("listening", open))
+    }
+
+    fn exposure_warning(&self) -> Option<Value> {
+        let (open, covered) = self.exposure();
+        (!open.is_empty() && !covered).then(|| json!({"code": "open_network", "message": format!("Starting is refused. {}", Self::exposure_text(&open))}))
+    }
+
     pub fn state(&self) -> Value {
         let mut v = lock(&self.core).state_json();
+        if let (Some(w), Some(a)) = (v["warnings"].as_array_mut(), self.exposure_warning()) {
+            w.insert(0, a);
+        }
         let s = lock(&self.store);
         v["ui"] = json!(s.prefs.ui);
         v["link"] = json!(self.link.name());
@@ -306,7 +363,7 @@ impl App {
                 id = format!("{base}-{n}");
                 n += 1;
             }
-            let conf = ToyConf { id, name: name.into(), model, max_level: model.default_max(), link: "local".into(), address, auto_connect: true };
+            let conf = ToyConf { id, name: name.into(), model, max_level: model.default_max(), link: "local".into(), address, auto_connect: true, placement: None };
             s.prefs.toys.push(conf.clone());
             s.save_prefs().map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
             conf
@@ -316,7 +373,7 @@ impl App {
         self.toy_json(&conf.id)
     }
 
-    pub fn patch_toy(&self, id: &str, name: Option<String>, max_level: Option<u8>, auto_connect: Option<bool>) -> Result<Value, ApiError> {
+    pub fn patch_toy(&self, id: &str, name: Option<String>, max_level: Option<u8>, auto_connect: Option<bool>, placement: Option<String>) -> Result<Value, ApiError> {
         if let Some(n) = &name
             && (n.trim().is_empty() || n.chars().count() > 40 || n.chars().any(char::is_control)) {
                 return Err(ApiError::invalid("a toy's name is 1 to 40 characters"));
@@ -325,6 +382,10 @@ impl App {
             return Err(ApiError::invalid("maxLevel is 0 to 20"));
         }
         let was_auto = lock(&self.core).toy(id)?.auto_connect;
+        // first, as it is the change that can be refused; an empty name means no placement
+        if let Some(p) = placement {
+            lock(&self.core).set_placement(id, Some(p).filter(|p| !p.is_empty()))?;
+        }
         lock(&self.core).rename_toy(id, name.map(|n| n.trim().to_string()), max_level)?;
         if let Some(on) = auto_connect {
             lock(&self.core).set_auto_connect(id, on)?;
@@ -332,13 +393,14 @@ impl App {
         let t = {
             let c = lock(&self.core);
             let t = c.toy(id)?;
-            (t.name.clone(), t.max_level, t.auto_connect, t.link)
+            (t.name.clone(), t.max_level, t.auto_connect, t.link, t.placement.clone())
         };
         let mut s = lock(&self.store);
         if let Some(x) = s.prefs.toys.iter_mut().find(|x| x.id == id) {
             x.name = t.0;
             x.max_level = t.1;
             x.auto_connect = t.2;
+            x.placement = t.4;
         }
         s.save_prefs().map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
         drop(s);
@@ -400,6 +462,12 @@ impl App {
         self.toy_json(id)
     }
 
+    /// Says a toy that lost its link has been switched off by hand.
+    pub fn switched_off(&self, id: &str) -> Result<Value, ApiError> {
+        lock(&self.core).switched_off(id)?;
+        self.toy_json(id)
+    }
+
     // ---- levels ----
 
     pub fn set_base(&self, id: &str, levels: &[u8]) -> Result<Value, ApiError> {
@@ -408,6 +476,7 @@ impl App {
     }
 
     pub fn run_toy(&self, id: &str, levels: &[u8], secs: u32) -> Result<Value, ApiError> {
+        self.check_exposure()?;
         let (applied, clamped) = lock(&self.core).run(id, levels, secs).map_err(|e| ApiError::from(e).with("toy", id))?;
         Ok(json!({"toy": id, "applied": applied, "clamped": clamped, "secs": secs}))
     }
@@ -468,6 +537,58 @@ impl App {
         Ok(())
     }
 
+    // ---- placements ----
+
+    pub fn placements_json(&self) -> Value {
+        json!(lock(&self.core).placements)
+    }
+
+    /// Adds, changes or (with null) removes placements. The file is read again first, so edits made by hand are kept.
+    pub fn patch_placements(&self, patch: Value) -> Result<Value, ApiError> {
+        let Some(patch) = patch.as_object() else { return Err(ApiError::bad_request("send a JSON object of name and limit")) };
+        let internal = |e: String| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", e);
+        // the store is held throughout, so that two changes cannot overwrite each other
+        let s = lock(&self.store);
+        let path = s.dir.placements_path();
+        let mut all: Placements = placement::load(&path).map_err(|e| ApiError::new(StatusCode::CONFLICT, "conflict", format!("placements.json cannot be read, so it is left as it is: {e}")))?;
+        for (name, v) in patch {
+            if v.is_null() {
+                let users: Vec<String> = lock(&self.core).toys.iter().filter(|t| t.placement.as_deref() == Some(name)).map(|t| t.name.clone()).collect();
+                if !users.is_empty() {
+                    return Err(ApiError::new(StatusCode::CONFLICT, "conflict", format!("{} uses '{name}'; give it another placement first", users.join(", "))));
+                }
+                all.remove(name);
+                continue;
+            }
+            if !placement::valid_name(name) {
+                return Err(ApiError::invalid("a placement's name is 1 to 40 characters, with no space at either end"));
+            }
+            let Some(limit) = v.as_u64().filter(|&n| n <= LEVEL_MAX as u64) else { return Err(ApiError::invalid("a limit is a level from 0 to 20")) };
+            all.insert(name.clone(), limit as u8);
+        }
+        lock(&self.core).set_placements(all.clone())?;
+        placement::save(&path, &all).map_err(|e| internal(e.to_string()))?;
+        drop(s);
+        Ok(json!(all))
+    }
+
+    /// Writes each toy's placement to the preferences, after a session has set them.
+    fn save_toy_placements(&self) -> Result<(), ApiError> {
+        let now: Vec<(String, Option<String>)> = lock(&self.core).toys.iter().map(|t| (t.id.clone(), t.placement.clone())).collect();
+        let mut s = lock(&self.store);
+        let mut changed = false;
+        for (id, p) in now {
+            if let Some(x) = s.prefs.toys.iter_mut().find(|x| x.id == id && x.placement != p) {
+                x.placement = p;
+                changed = true;
+            }
+        }
+        if changed {
+            s.save_prefs().map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
+        }
+        Ok(())
+    }
+
     // ---- playlists ----
 
     pub fn playlist_json(&self, id: &str) -> Result<Value, ApiError> {
@@ -513,6 +634,7 @@ impl App {
     }
 
     pub fn play(&self, id: &str) -> Result<Value, ApiError> {
+        self.check_exposure()?;
         lock(&self.core).play(id).map_err(|e| ApiError::from(e).with("toy", id))?;
         self.playlist_json(id)
     }
@@ -555,7 +677,10 @@ impl App {
     pub fn session_json(&self) -> Value {
         let c = lock(&self.core);
         let mut v = c.session_json();
-        v["warnings"] = json!(c.warnings());
+        let mut w = c.warnings();
+        drop(c);
+        w.splice(0..0, self.exposure_warning());
+        v["warnings"] = json!(w);
         v
     }
 
@@ -565,6 +690,7 @@ impl App {
     }
 
     pub fn start_session(&self) -> Result<Value, ApiError> {
+        self.check_exposure()?;
         lock(&self.core).start_session()?;
         Ok(self.session_json())
     }
@@ -607,8 +733,17 @@ impl App {
         if !backed_off.is_empty() {
             return Err(ApiError::new(StatusCode::CONFLICT, "conflict", format!("{} is held by Backoff; load the session when it is over", backed_off.join(", "))).with("toys", backed_off));
         }
+        // without its placement the toy would be capped by something else than the session was made for
+        let unknown: Vec<String> = {
+            let c = lock(&self.core);
+            f.toys.iter().filter_map(|t| t.placement.clone()).filter(|p| !c.placements.contains_key(p)).collect()
+        };
+        if !unknown.is_empty() {
+            return Err(ApiError::new(StatusCode::CONFLICT, "placement_missing", format!("this session needs the placement {}, which is not set up here", unknown.join(", "))).with("placements", unknown));
+        }
         lock(&self.core).load_session(&f);
         self.save_hold_settings()?;
+        self.save_toy_placements()?;
         Ok(self.state())
     }
 
@@ -756,6 +891,12 @@ impl App {
             np.clamp();
             s.prefs = np;
             s.save_prefs().map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
+            let mut c = lock(&self.core);
+            c.set_fold_after(s.prefs.ui.fold_offline_mins);
+            c.set_watchdog(s.prefs.safety.silent_secs as f64, s.prefs.safety.escalate_secs as f64);
+            if p.get("safety").and_then(|x| x.get("allowOpenAccess")).is_some() {
+                info!("allowOpenAccess is now {}", if s.prefs.safety.allow_open_access { "on: a session may start with no token, whatever the program listens on" } else { "off" });
+            }
         }
         let mut v = self.settings_json();
         v["restartNeeded"] = json!(restart);
@@ -837,7 +978,7 @@ async fn toy_task(app: Arc<App>, id: String, mut want: watch::Receiver<bool>, mu
         let _ = write(&c.conn, protocol::DEVICE_TYPE).await;
         let _ = write(&c.conn, protocol::BATTERY).await;
         let mut last_written: Option<Vec<u8>> = None;
-        let mut battery = interval(BATTERY_EVERY);
+        let mut battery = interval(PROBE_EVERY);
         battery.tick().await;
         let mut lost = false;
         loop {
@@ -850,6 +991,11 @@ async fn toy_task(app: Arc<App>, id: String, mut want: watch::Receiver<bool>, mu
                         if ok { lock(&app.core).stop_confirmed(&id); }
                         if let Some(a) = ack { let _ = a.send(ok); }
                         if !ok { lost = true; break; }
+                    }
+                    Some(WCmd::Reconnect) => {
+                        warn!("{name} stopped answering: dropping the link and connecting again");
+                        lost = true;
+                        break;
                     }
                     None => return,
                 },
@@ -865,7 +1011,8 @@ async fn toy_task(app: Arc<App>, id: String, mut want: watch::Receiver<bool>, mu
                 }
                 ev = c.events.recv() => match ev {
                     Some(LinkEvent::Reply(s)) => {
-                        lock(&app.core).set_reply(&id, s.clone());
+                        let fx = lock(&app.core).set_reply(&id, s.clone());
+                        app.dispatch(fx);
                         match protocol::parse_reply(&s) {
                             Reply::Battery(b) => lock(&app.core).set_battery(&id, b),
                             Reply::DeviceType { code, firmware } => {

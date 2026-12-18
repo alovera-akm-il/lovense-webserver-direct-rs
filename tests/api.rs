@@ -472,3 +472,162 @@ async fn a_level_still_waiting_is_never_written_after_a_stop() {
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(h.sim.levels(EDGE), [0, 0], "{:?}", &h.sim.log(EDGE)[before..]);
 }
+
+#[tokio::test]
+async fn a_placement_caps_its_toy_and_is_saved() {
+    let h = H::new("placements").await;
+    h.connect_both().await;
+    let file = h.root.join("placements.json");
+    assert_eq!(h.get("/placements").await, json!({}));
+    assert_eq!(h.ok(Method::PATCH, "/placements", Some(json!({"inner": 13, "outer": 20}))).await, json!({"inner": 13, "outer": 20}));
+    h.fails(Method::PATCH, "/placements", Some(json!({"inner": 21})), StatusCode::UNPROCESSABLE_ENTITY, "invalid").await;
+    h.fails(Method::PATCH, "/toys/edger", Some(json!({"placement": "nowhere"})), StatusCode::UNPROCESSABLE_ENTITY, "invalid").await;
+
+    let t = h.ok(Method::PATCH, "/toys/edger", Some(json!({"placement": "inner"}))).await;
+    assert_eq!((&t["placement"], &t["cap"], &t["maxLevel"]), (&json!("inner"), &json!(13), &json!(20)));
+    let v = h.ok(Method::PUT, "/toys/edger/base", Some(json!({"levels": 18}))).await;
+    assert_eq!((&v["applied"], &v["clamped"]), (&json!([13, 13]), &json!(true)));
+    h.fails(Method::PATCH, "/placements", Some(json!({"inner": null})), StatusCode::CONFLICT, "conflict").await;
+    let saved: Value = serde_json::from_slice(&std::fs::read(h.root.join("preferences.json")).unwrap()).unwrap();
+    assert_eq!(saved["toys"][0]["placement"], "inner");
+
+    // a session remembers where each toy was, and loading it puts that back
+    let slug = h.post("/session/save", json!({"name": "Placed"})).await["slug"].as_str().unwrap().to_string();
+    h.ok(Method::PATCH, "/toys/edger", Some(json!({"placement": ""}))).await;
+    assert_eq!(h.get("/toys/edger").await["cap"], 20);
+    h.ok(Method::POST, &format!("/library/sessions/{slug}/load"), None).await;
+    assert_eq!(h.get("/toys/edger").await["placement"], "inner");
+
+    // a file that cannot be read is never written over
+    std::fs::write(&file, "not json").unwrap();
+    h.fails(Method::PATCH, "/placements", Some(json!({"outer": 5})), StatusCode::CONFLICT, "conflict").await;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "not json");
+}
+
+#[tokio::test]
+async fn an_offline_toy_says_how_long_and_can_be_marked_switched_off() {
+    let h = H::new("offline").await;
+    h.connect_both().await;
+    let t = h.get("/toys/edger").await;
+    assert_eq!((&t["offlineSecs"], &t["folded"]), (&Value::Null, &json!(false)), "a connected toy has been offline for no time");
+
+    // the time before it is folded away: kept in range and saved
+    assert_eq!(h.get("/settings").await["ui"]["foldOfflineMins"], 60);
+    assert_eq!(h.ok(Method::PATCH, "/settings", Some(json!({"ui": {"foldOfflineMins": 5}}))).await["ui"]["foldOfflineMins"], 5);
+    assert_eq!(h.ok(Method::PATCH, "/settings", Some(json!({"ui": {"foldOfflineMins": 999999}}))).await["ui"]["foldOfflineMins"], 10080);
+    assert_eq!(h.ok(Method::PATCH, "/settings", Some(json!({"ui": {"foldOfflineMins": 0}}))).await["ui"]["foldOfflineMins"], 0);
+    h.fails(Method::PATCH, "/settings", Some(json!({"ui": {"foldOfflineMins": "soon"}})), StatusCode::UNPROCESSABLE_ENTITY, "invalid").await;
+    let on_disk: Value = serde_json::from_slice(&std::fs::read(h.root.join("preferences.json")).unwrap()).unwrap();
+    assert_eq!(on_disk["ui"]["foldOfflineMins"], 0);
+
+    // a toy that drops while playing says so, and stays until it is said to be off
+    h.ok(Method::PUT, "/toys/edger/playlist", Some(json!({"items": [{"pat": "steady", "dur": 60}]}))).await;
+    h.ok(Method::PUT, "/toys/edger/base", Some(json!({"levels": [10, 10]}))).await;
+    h.ok(Method::POST, "/toys/edger/playlist/play", None).await;
+    let sim = h.sim.clone();
+    h.until("playing", 3, || sim.levels(EDGE) == [7, 7]).await;
+    h.sim.drop_link(EDGE);
+    let app = h.app.clone();
+    h.until("link lost", 3, || app.toy_json("edger").map(|t| t["link"] == "lost").unwrap_or(false)).await;
+    let t = h.get("/toys/edger").await;
+    assert!(t["offlineSecs"].is_u64(), "{t}");
+    assert_eq!((&t["mayBeRunning"], &t["folded"]), (&json!(true), &json!(false)));
+    let t = h.ok(Method::POST, "/toys/edger/switched-off", None).await;
+    assert_eq!(t["mayBeRunning"], false);
+    h.fails(Method::POST, "/toys/nobody/switched-off", None, StatusCode::NOT_FOUND, "not_found").await;
+}
+
+#[tokio::test]
+async fn a_toy_that_stops_answering_is_reconnected_and_then_everything_is_stopped() {
+    let h = H::new("watchdog").await;
+    h.connect_both().await;
+    // the real times are 10 and 30 seconds
+    h.app.core.lock().unwrap().set_watchdog(2.0, 5.0);
+    for toy in ["edger", "hush2-17"] {
+        h.ok(Method::PUT, &format!("/toys/{toy}/playlist"), Some(json!({"items": [{"pat": "steady", "dur": 600}]}))).await;
+        h.ok(Method::PUT, &format!("/toys/{toy}/base"), Some(json!({"levels": 10}))).await;
+        h.ok(Method::POST, &format!("/toys/{toy}/playlist/play"), None).await;
+    }
+    let sim = h.sim.clone();
+    h.until("both running", 3, || sim.levels(EDGE) == [7, 7] && sim.levels(HUSH) == [7]).await;
+
+    // it stays connected and keeps doing what it was told, but says nothing
+    h.sim.mute(EDGE, true);
+    let app = h.app.clone();
+    let watch = move |state: &'static str| {
+        let app = app.clone();
+        move || app.toy_json("edger").map(|t| t["watchdog"]["state"] == state).unwrap_or(false)
+    };
+    h.until("it is reconnected", 10, watch("reconnecting")).await;
+    h.until("it is an emergency", 10, watch("emergency")).await;
+    h.until("the other toy is stopped", 3, || sim.levels(HUSH) == [0]).await;
+    assert_eq!(h.sim.levels(EDGE), [7, 7], "nothing can reach it");
+    let t = h.get("/toys/edger").await;
+    assert_eq!((&t["watchdog"]["state"], &t["folded"]), (&json!("emergency"), &json!(false)));
+    let w = h.get("/state").await["warnings"].to_string();
+    assert!(w.contains("toy_unreachable") && w.contains("Switch Edger off with its own button"), "{w}");
+    assert_eq!(h.get("/toys/hush2-17").await["watchdog"]["state"], "ok");
+
+    // it answers again: it is told to stop, and the watch is over
+    h.sim.mute(EDGE, false);
+    let app = h.app.clone();
+    h.until("it answers", 8, || app.toy_json("edger").map(|t| t["watchdog"]["state"] == "ok").unwrap_or(false)).await;
+    h.until("it was told to stop", 3, || sim.levels(EDGE) == [0, 0]).await;
+}
+
+#[tokio::test]
+async fn the_watchdog_and_log_settings_are_kept_in_range() {
+    let h = H::new("safety-settings").await;
+    let s = h.get("/settings").await;
+    assert_eq!((&s["safety"]["silentSecs"], &s["safety"]["escalateSecs"], &s["safety"]["allowOpenAccess"]), (&json!(10), &json!(30), &json!(false)));
+    assert_eq!(s["log"], json!({"maxTotalMb": 100, "maxFileMb": 10}), "the logs rotate and never take more than 100 MB");
+    let set = |v: Value| h.ok(Method::PATCH, "/settings", Some(json!({"safety": v})));
+    let s = set(json!({"silentSecs": 2})).await;
+    assert_eq!((&s["safety"]["silentSecs"], &s["safety"]["escalateSecs"]), (&json!(6), &json!(30)), "a shorter silence than the probes allow is a slow reply");
+    let s = set(json!({"silentSecs": 60, "escalateSecs": 61})).await;
+    assert_eq!((&s["safety"]["silentSecs"], &s["safety"]["escalateSecs"]), (&json!(60), &json!(65)), "escalation comes after the first stage");
+    assert_eq!(set(json!({"escalateSecs": 99999})).await["safety"]["escalateSecs"], 600);
+    assert_eq!(set(json!({"silentSecs": 0})).await["safety"]["silentSecs"], 0, "0 turns it off");
+    let on_disk: Value = serde_json::from_slice(&std::fs::read(h.root.join("preferences.json")).unwrap()).unwrap();
+    assert_eq!(on_disk["safety"]["silentSecs"], 0);
+}
+
+#[tokio::test]
+async fn nothing_starts_while_the_program_is_open_to_the_network_without_a_token() {
+    let h = H::new("exposure").await;
+    h.connect_both().await;
+    h.ok(Method::PUT, "/toys/edger/playlist", Some(json!({"items": [{"pat": "steady", "dur": 60}]}))).await;
+    let ip = |a: &str| -> std::net::IpAddr { a.parse().unwrap() };
+
+    // only this computer: nothing to check
+    h.app.set_listening(vec![ip("127.0.0.1")]);
+    h.ok(Method::POST, "/session/start", None).await;
+    h.ok(Method::POST, "/stop", None).await;
+    assert!(!h.get("/state").await["warnings"].to_string().contains("open_network"));
+
+    // the Wi-Fi address too, and no token
+    h.app.set_listening(vec![ip("127.0.0.1"), ip("192.168.1.133")]);
+    let w = h.get("/state").await["warnings"].to_string();
+    assert!(w.contains("open_network") && w.contains("192.168.1.133"), "{w}");
+    assert!(h.get("/session").await["warnings"].to_string().contains("open_network"));
+    for (method, path, body) in [(Method::POST, "/session/start", None), (Method::POST, "/toys/edger/playlist/play", None), (Method::POST, "/toys/edger/run", Some(json!({"levels": 3, "secs": 5})))] {
+        let v = h.fails(method, path, body, StatusCode::CONFLICT, "open_network").await;
+        assert!(v["error"]["message"].as_str().unwrap().contains("settings set token"), "{v}");
+    }
+    assert_eq!(h.get("/toys/edger").await["activity"], "idle");
+    // what only makes a toy quieter is never refused
+    h.ok(Method::POST, "/stop", None).await;
+    h.ok(Method::PUT, "/toys/edger/base", Some(json!({"levels": 0}))).await;
+
+    // you may say you know
+    h.ok(Method::PATCH, "/settings", Some(json!({"safety": {"allowOpenAccess": true}}))).await;
+    h.ok(Method::POST, "/session/start", None).await;
+    h.ok(Method::POST, "/stop", None).await;
+    assert!(!h.get("/state").await["warnings"].to_string().contains("open_network"));
+    h.ok(Method::PATCH, "/settings", Some(json!({"safety": {"allowOpenAccess": false}}))).await;
+    h.fails(Method::POST, "/session/start", None, StatusCode::CONFLICT, "open_network").await;
+
+    // or there is a token
+    h.app.store.lock().unwrap().prefs.token = Some("s3cret".into());
+    assert!(h.app.start_session().is_ok());
+}

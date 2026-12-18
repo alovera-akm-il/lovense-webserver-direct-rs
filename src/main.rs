@@ -162,6 +162,7 @@ async fn main() -> Result<()> {
     // where the page can be reached from other computers, if anywhere
     let lan_url = wifi.as_ref().filter(|w| listeners.iter().any(|(a, _)| a.ip().is_unspecified() || a.ip() == IpAddr::V4(w.ip))).map(|w| format!("http://{}:{}/", w.ip, prefs.port));
     let app = App::new(link, store);
+    app.set_listening(listeners.iter().map(|(a, _)| a.ip()).collect());
     app.run();
     let router = api::router(app.clone());
     let mut servers = Vec::new();

@@ -9,6 +9,7 @@ pub mod error;
 pub mod link;
 pub mod logging;
 pub mod model;
+pub mod placement;
 pub mod net;
 pub mod protocol;
 pub mod store;

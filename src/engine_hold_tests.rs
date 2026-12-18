@@ -15,7 +15,7 @@ struct Rig {
 
 impl Rig {
     fn new(toys: &[(&str, Model)]) -> Rig {
-        let confs: Vec<ToyConf> = toys.iter().map(|(id, m)| ToyConf { id: (*id).into(), name: id.to_uppercase(), model: *m, max_level: 20, link: "local".into(), address: format!("addr-{id}"), auto_connect: true }).collect();
+        let confs: Vec<ToyConf> = toys.iter().map(|(id, m)| ToyConf { id: (*id).into(), name: id.to_uppercase(), model: *m, max_level: 20, link: "local".into(), address: format!("addr-{id}"), auto_connect: true, placement: None }).collect();
         let mut c = Core::new(&confs, 12345);
         let wf = Waveform { version: 1, name: "Full".into(), samples: vec![100; 40] };
         let pat = Pattern { version: 1, name: "Full".into(), toys: vec![Model::Edge, Model::Hush, Model::Machine], tracks: vec![Track { wf: FULL.into(), speed: 1.0, scale: 100.0 }] };
@@ -55,6 +55,7 @@ impl Rig {
                     let n = self.c.toy(&toy).map_or(1, |t| t.base.len());
                     self.on.insert(toy, vec![0; n]);
                 }
+                Effect::Reconnect { .. } => {}
             }
         }
     }

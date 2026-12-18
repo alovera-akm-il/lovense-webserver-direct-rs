@@ -62,10 +62,12 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/toys/{id}", get(get_toy).patch(patch_toy).delete(forget_toy))
         .route("/toys/{id}/connect", post(connect))
         .route("/toys/{id}/disconnect", post(disconnect))
+        .route("/toys/{id}/switched-off", post(switched_off))
         .route("/toys/{id}/base", put(set_base))
         .route("/toys/{id}/run", post(run))
         .route("/toys/{id}/stop", post(stop_toy))
         .route("/stop", post(stop_all))
+        .route("/placements", get(placements).patch(patch_placements))
         .route("/holds", post(press_holds))
         .route("/holds/end", post(end_holds))
         .route("/holds/settings", get(hold_settings).patch(patch_hold_settings))
@@ -195,9 +197,10 @@ struct PatchToy {
     name: Option<String>,
     max_level: Option<u8>,
     auto_connect: Option<bool>,
+    placement: Option<String>,
 }
 async fn patch_toy(State(app): S, Path(id): Path<String>, J(b): J<PatchToy>) -> R {
-    Ok(Json(app.patch_toy(&id, b.name, b.max_level, b.auto_connect)?))
+    Ok(Json(app.patch_toy(&id, b.name, b.max_level, b.auto_connect, b.placement)?))
 }
 async fn forget_toy(State(app): S, Path(id): Path<String>) -> R {
     Ok(Json(app.forget_toy(&id)?))
@@ -207,6 +210,9 @@ async fn connect(State(app): S, Path(id): Path<String>) -> R {
 }
 async fn disconnect(State(app): S, Path(id): Path<String>) -> R {
     Ok(Json(app.disconnect(&id).await?))
+}
+async fn switched_off(State(app): S, Path(id): Path<String>) -> R {
+    Ok(Json(app.switched_off(&id)?))
 }
 
 // ---- levels ----
@@ -246,6 +252,15 @@ async fn stop_toy(State(app): S, Path(id): Path<String>) -> R {
 }
 async fn stop_all(State(app): S) -> R {
     Ok(Json(app.stop_all().await))
+}
+
+// ---- placements ----
+
+async fn placements(State(app): S) -> R {
+    Ok(Json(app.placements_json()))
+}
+async fn patch_placements(State(app): S, J(b): J<Value>) -> R {
+    Ok(Json(app.patch_placements(b)?))
 }
 
 // ---- Backoff, Defer and Cooldown ----

@@ -16,6 +16,7 @@ use crate::{
     config::ToyConf,
     hold::{self, Hold, HoldKind, HoldSettings, Step},
     model::*,
+    placement::Placements,
 };
 
 /// No more than this much time is counted for one tick, so a stalled program never skips ahead in a playlist.
@@ -64,6 +65,8 @@ pub enum Effect {
     Levels { toy: String, levels: Vec<u8> },
     /// Stop now, ahead of everything else.
     Stop { toy: String },
+    /// Drop the link and connect again: the toy has stopped answering.
+    Reconnect { toy: String },
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -98,6 +101,9 @@ pub struct Toy {
     pub model: Model,
     pub address: String,
     pub max_level: u8,
+    /// Where it is being used, and that placement's limit (0 if `placements.json` does not have the name).
+    pub placement: Option<String>,
+    pub limit: Option<u8>,
     /// Saved to be connected again whenever it is found (at start, and after it was off or out of range).
     pub auto_connect: bool,
     /// A connection is wanted: the program is connecting it, or looking for it.
@@ -115,6 +121,16 @@ pub struct Toy {
     pub last_reply: Option<String>,
     /// After a lost link: the toy may be vibrating and nothing can reach it.
     pub may_be_running: bool,
+    /// Seconds since it was last connected (since the program started, if it has not been).
+    pub offline: f64,
+    /// Its link dropped while it was playing or running, and nobody has said it is off: it is not folded away.
+    lost_going: bool,
+    /// Seconds since the toy last answered. Counted while it is connected, and after it has gone quiet, until it answers.
+    silent: f64,
+    /// 0: answering. 1: quiet for `silent_secs`, being reconnected. 2: quiet for `escalate_secs`.
+    wd_stage: u8,
+    /// It was playing or running when it went quiet.
+    wd_going: bool,
     missing_noted: bool,
     /// Backoff, Defer or Cooldown in effect.
     pub hold: Option<Hold>,
@@ -124,13 +140,18 @@ pub struct Toy {
 }
 
 impl Toy {
+    /// The highest level this toy is ever given: its own limit, or its placement's if that is lower.
+    pub fn cap(&self) -> u8 {
+        self.limit.map_or(self.max_level, |l| l.min(self.max_level))
+    }
+
     /// The level a motor is given by the base and the item that is playing, before the waveform shapes it.
     fn item_level(&self, m: usize) -> u8 {
         let offset = match self.pl.order.get(self.pl.index).and_then(|&o| self.pl.items.get(o)) {
             Some(it) if self.pl.status == Status::Playing && !self.at_base => it.level,
             _ => 0,
         };
-        (self.base[m] as i32 + offset).clamp(0, self.max_level as i32) as u8
+        (self.base[m] as i32 + offset).clamp(0, self.cap() as i32) as u8
     }
 
     /// The level a hold keeps a motor at, before it starts to climb back.
@@ -141,16 +162,16 @@ impl Toy {
             HoldKind::Defer => {
                 let v = settings.defer_level(h.reference(m, base));
                 let v = if self.pl.status == Status::Paused { v.min(base) } else { v };
-                v.min(self.max_level)
+                v.min(self.cap())
             }
-            HoldKind::Cooldown => h.level[m].min(base).min(self.max_level),
+            HoldKind::Cooldown => h.level[m].min(base).min(self.cap()),
         }
     }
 
     /// The level a motor is given now: the item's, or what a hold makes of it.
     fn level_now(&self, m: usize, settings: &HoldSettings) -> u8 {
         match &self.hold {
-            Some(h) if h.ramping => hold::climb(h.from[m], self.item_level(m), h.elapsed).min(self.max_level),
+            Some(h) if h.ramping => hold::climb(h.from[m], self.item_level(m), h.elapsed).min(self.cap()),
             Some(h) => self.held_level(m, h, settings),
             None => self.item_level(m),
         }
@@ -212,6 +233,13 @@ pub struct Core {
     pub session: Session,
     /// What Defer and Cooldown do; changes apply to holds already running.
     pub holds: HoldSettings,
+    /// The limit of each placement, from `placements.json`.
+    pub placements: Placements,
+    /// Seconds a toy may be offline before it is folded away on the page; 0 means never.
+    fold_after: f64,
+    /// The watchdog: seconds of silence before a connected toy is reconnected (0 is off), and before it is an emergency.
+    wd_silent: f64,
+    wd_escalate: f64,
     waveforms: HashMap<String, Waveform>,
     patterns: HashMap<String, Pattern>,
     last_tick: Option<Instant>,
@@ -223,6 +251,16 @@ pub struct Core {
     pub ws_rev: u64,
 }
 
+/// Whether the toy is answering: `ok`, `reconnecting` (quiet, being reconnected) or `emergency` (quiet for too long).
+fn watchdog_json(t: &Toy) -> Value {
+    let state = match t.wd_stage {
+        0 => "ok",
+        1 => "reconnecting",
+        _ => "emergency",
+    };
+    json!({"state": state, "silentSecs": if t.wd_stage > 0 { json!(t.silent as u64) } else { Value::Null }, "wasRunning": t.wd_stage > 0 && t.wd_going})
+}
+
 fn toy_from(c: &ToyConf) -> Toy {
     let n = c.model.motors();
     Toy {
@@ -231,6 +269,9 @@ fn toy_from(c: &ToyConf) -> Toy {
         model: c.model,
         address: c.address.clone(),
         max_level: c.max_level.min(LEVEL_MAX),
+        placement: c.placement.clone(),
+        // held at 0 until the placements have been given to the engine
+        limit: c.placement.as_ref().map(|_| 0),
         auto_connect: c.auto_connect,
         searching: false,
         link: LinkState::Disconnected,
@@ -243,6 +284,11 @@ fn toy_from(c: &ToyConf) -> Toy {
         sent: vec![0; n],
         last_reply: None,
         may_be_running: false,
+        offline: 0.0,
+        lost_going: false,
+        silent: 0.0,
+        wd_stage: 0,
+        wd_going: false,
         missing_noted: false,
         hold: None,
         at_base: false,
@@ -256,6 +302,10 @@ impl Core {
             toys: toys.iter().map(toy_from).collect(),
             session: Session { status: SessionStatus::Stopped, length: 0, elapsed: 0.0, name: None },
             holds: HoldSettings::default(),
+            placements: Placements::new(),
+            fold_after: 0.0,
+            wd_silent: 0.0,
+            wd_escalate: 0.0,
             waveforms: HashMap::new(),
             patterns: HashMap::new(),
             last_tick: None,
@@ -345,15 +395,57 @@ impl Core {
             self.toys[i].name = n;
         }
         if let Some(m) = max_level {
-            let t = &mut self.toys[i];
-            t.max_level = m.min(LEVEL_MAX);
-            let mx = t.max_level;
-            for b in &mut t.base {
-                *b = (*b).min(mx);
-            }
+            self.toys[i].max_level = m.min(LEVEL_MAX);
+            self.recap(i);
         }
         self.bump_ws();
         Ok(())
+    }
+
+    /// Takes new placement limits. Refused if it would raise a held toy.
+    pub fn set_placements(&mut self, placements: Placements) -> Result<(), EngineError> {
+        for t in &self.toys {
+            self.check_recap(t, t.placement.as_deref(), &placements)?;
+        }
+        self.placements = placements;
+        (0..self.toys.len()).for_each(|i| self.recap(i));
+        self.bump_ws();
+        Ok(())
+    }
+
+    /// Says where a toy is being used, or that it is nowhere in particular.
+    pub fn set_placement(&mut self, id: &str, placement: Option<String>) -> Result<(), EngineError> {
+        let i = self.idx(id)?;
+        if let Some(p) = &placement
+            && !self.placements.contains_key(p)
+        {
+            return Err(EngineError::Invalid(format!("there is no placement called '{p}'")));
+        }
+        self.check_recap(&self.toys[i], placement.as_deref(), &self.placements)?;
+        self.toys[i].placement = placement;
+        self.recap(i);
+        self.bump_ws();
+        Ok(())
+    }
+
+    fn check_recap(&self, t: &Toy, placement: Option<&str>, placements: &Placements) -> Result<(), EngineError> {
+        let new = placement.map_or(t.max_level, |p| placements.get(p).copied().unwrap_or(0).min(t.max_level));
+        if new > t.cap() {
+            t.refuse_raise()?;
+        }
+        Ok(())
+    }
+
+    /// Works out a toy's limit again and brings what it was set to do down to it. The tick clamps what is sent.
+    fn recap(&mut self, i: usize) {
+        let t = &mut self.toys[i];
+        t.limit = t.placement.as_ref().map(|p| self.placements.get(p).copied().unwrap_or(0));
+        let cap = t.cap();
+        t.base.iter_mut().for_each(|b| *b = (*b).min(cap));
+        if let Some(r) = &mut t.run {
+            r.levels.iter_mut().for_each(|v| *v = (*v).min(cap));
+        }
+        t.out_f.iter_mut().for_each(|v| *v = v.min(cap as f32));
     }
 
     pub fn set_auto_connect(&mut self, id: &str, on: bool) -> Result<(), EngineError> {
@@ -383,6 +475,12 @@ impl Core {
         t.link = state;
         match state {
             LinkState::Connected => {
+                t.offline = 0.0;
+                t.lost_going = false;
+                // a toy that went quiet is only known to be back when it answers, not when it connects
+                if t.wd_stage == 0 {
+                    t.silent = 0.0;
+                }
                 // never resume by itself: whatever it was doing, it starts stopped
                 t.pl.status = Status::Stopped;
                 t.pl.pos = 0.0;
@@ -400,6 +498,10 @@ impl Core {
                 t.run = None;
                 t.out_f = vec![0.0; t.base.len()];
                 t.may_be_running = was_going || old == LinkState::Connected;
+                t.lost_going |= was_going;
+                if t.wd_stage == 0 {
+                    t.silent = 0.0;
+                }
                 let (name, tid) = (t.name.clone(), t.id.clone());
                 self.notice("warn", Some(&tid), "link_lost", format!("{name} lost its Bluetooth link. It may still be running; switch it off on the toy."));
             }
@@ -408,11 +510,52 @@ impl Core {
                     t.pl.status = Status::Paused;
                 }
                 t.run = None;
+                t.wd_stage = 0;
+                t.silent = 0.0;
             }
             LinkState::Connecting => {}
         }
         self.bump();
         fx
+    }
+
+    /// How long a toy may be offline before the page folds it away, in minutes; 0 means never.
+    pub fn set_fold_after(&mut self, mins: u32) {
+        self.fold_after = mins as f64 * 60.0;
+        self.bump();
+    }
+
+    /// The watchdog's times, in seconds. A silence of 0 turns it off.
+    pub fn set_watchdog(&mut self, silent: f64, escalate: f64) {
+        self.wd_silent = silent;
+        self.wd_escalate = escalate.max(silent);
+        if silent <= 0.0 {
+            for t in &mut self.toys {
+                t.wd_stage = 0;
+                t.silent = 0.0;
+            }
+        }
+        self.bump();
+    }
+
+    /// Whether the page should fold the toy away: it has been offline for the set time. One that was going when its link
+    /// dropped is not folded until it is connected again or someone says it has been switched off.
+    fn folded(&self, t: &Toy) -> bool {
+        self.fold_after > 0.0 && t.link != LinkState::Connected && t.offline >= self.fold_after && !t.lost_going && t.wd_stage == 0
+    }
+
+    /// Someone has switched the toy off by hand: it is no longer thought to be running.
+    pub fn switched_off(&mut self, id: &str) -> Result<(), EngineError> {
+        let i = self.idx(id)?;
+        let t = &mut self.toys[i];
+        if t.may_be_running || t.lost_going || t.wd_stage > 0 {
+            t.may_be_running = false;
+            t.lost_going = false;
+            t.wd_stage = 0;
+            t.silent = 0.0;
+            self.bump();
+        }
+        Ok(())
     }
 
     /// A stop reached the toy: it is known to be quiet now.
@@ -438,10 +581,22 @@ impl Core {
                 self.bump();
             }
     }
-    pub fn set_reply(&mut self, id: &str, r: String) {
-        if let Ok(i) = self.idx(id) {
-            self.toys[i].last_reply = Some(r);
+    /// The toy answered. If it had gone quiet it is back, and is told to stop, whatever it was doing.
+    pub fn set_reply(&mut self, id: &str, r: String) -> Vec<Effect> {
+        let Ok(i) = self.idx(id) else { return vec![] };
+        let t = &mut self.toys[i];
+        t.last_reply = Some(r);
+        let quiet_for = t.silent;
+        t.silent = 0.0;
+        if t.wd_stage == 0 {
+            return vec![];
         }
+        t.wd_stage = 0;
+        let (name, tid) = (t.name.clone(), t.id.clone());
+        let fx = (t.link == LinkState::Connected).then(|| Effect::Stop { toy: tid.clone() });
+        self.notice("info", Some(&tid), "toy_answers", format!("{name} answers again after {} s, and has been told to stop.", quiet_for.round() as u64));
+        self.bump();
+        fx.into_iter().collect()
     }
 
     // ---- levels ----
@@ -458,7 +613,7 @@ impl Core {
         let applied: Vec<u8> = (0..n)
             .map(|m| {
                 let want = levels[if levels.len() == 1 { 0 } else { m }];
-                let got = want.min(t.max_level);
+                let got = want.min(t.cap());
                 clamped |= got != want;
                 got
             })
@@ -490,7 +645,7 @@ impl Core {
         let applied: Vec<u8> = (0..n)
             .map(|m| {
                 let want = levels[if levels.len() == 1 { 0 } else { m }];
-                let got = want.min(t.max_level);
+                let got = want.min(t.cap());
                 clamped |= got != want;
                 got
             })
@@ -911,11 +1066,42 @@ impl Core {
         }
 
         let mut changed = false;
+        let mut emergency = false;
         for ti in 0..self.toys.len() {
+            if self.wd_silent > 0.0 {
+                let (limit, escalate) = (self.wd_silent, self.wd_escalate);
+                let t = &mut self.toys[ti];
+                if t.link == LinkState::Connected || t.wd_stage > 0 {
+                    t.silent += dt;
+                }
+                let (name, tid, silent) = (t.name.clone(), t.id.clone(), t.silent.round() as u64);
+                if t.link == LinkState::Connected && t.wd_stage == 0 && t.silent >= limit {
+                    t.wd_stage = 1;
+                    t.wd_going = t.run.is_some() || t.pl.status == Status::Playing || t.sent.iter().any(|&l| l > 0);
+                    fx.push(Effect::Reconnect { toy: tid.clone() });
+                    self.notice("warn", Some(&tid), "toy_silent", format!("{name} has not answered for {silent} s although its link is up. Reconnecting it."));
+                    changed = true;
+                } else if t.wd_stage == 1 && t.silent >= escalate {
+                    t.wd_stage = 2;
+                    changed = true;
+                    if t.wd_going {
+                        emergency = true;
+                        self.notice("warn", Some(&tid), "toy_unreachable", format!("{name} has not answered for {silent} s and cannot be stopped. Every other toy has been stopped. Switch {name} off with its own button now."));
+                    } else {
+                        self.notice("warn", Some(&tid), "toy_unreachable", format!("{name} has still not answered after {silent} s. It was not running, so nothing else was stopped."));
+                    }
+                }
+            }
             let mut stop_now = false;
             let mut finished = false;
             let mut wrapped = false;
             let connected = self.toys[ti].link == LinkState::Connected;
+            if !connected {
+                let before = self.toys[ti].offline;
+                self.toys[ti].offline += dt;
+                // the page is told when a toy has been away long enough to fold, not every second
+                changed |= self.fold_after > 0.0 && before < self.fold_after && self.toys[ti].offline >= self.fold_after;
+            }
             if connected {
                 let t = &mut self.toys[ti];
                 if let Some(r) = &mut t.run {
@@ -991,10 +1177,15 @@ impl Core {
                     None => *tg,
                 };
             }
-            let levels: Vec<u8> = t.out_f.iter().map(|v| v.round().clamp(0.0, t.max_level as f32) as u8).collect();
+            let levels: Vec<u8> = t.out_f.iter().map(|v| v.round().clamp(0.0, t.cap() as f32) as u8).collect();
             if levels != t.sent {
                 t.sent = levels.clone();
                 fx.push(Effect::Levels { toy: t.id.clone(), levels });
+            }
+        }
+        if emergency {
+            for (_, f, _) in self.stop_all() {
+                fx.extend(f);
             }
         }
         if changed {
@@ -1045,6 +1236,12 @@ impl Core {
         let mut w = vec![];
         let len = self.session.length;
         for t in &self.toys {
+            w.extend(self.placement_warning(t));
+            match t.wd_stage {
+                1 => w.push(json!({"toy": t.id, "code": "toy_silent", "message": format!("{} has not answered for {} s although its link is up. It is being reconnected.", t.name, t.silent as u64)})),
+                2 => w.push(json!({"toy": t.id, "code": "toy_unreachable", "message": format!("{} has not answered for {} s{}. Switch {} off with its own button.", t.name, t.silent as u64, if t.wd_going { " and cannot be stopped" } else { "" }, t.name)})),
+                _ => {}
+            }
             if t.pl.items.is_empty() {
                 continue;
             }
@@ -1057,6 +1254,24 @@ impl Core {
             }
         }
         w
+    }
+
+    fn placement_warning(&self, t: &Toy) -> Option<Value> {
+        let p = t.placement.as_ref()?;
+        let Some(&limit) = self.placements.get(p) else {
+            return Some(json!({"toy": t.id, "code": "placement_unknown", "message": format!("{}'s placement '{p}' is not in placements.json, so it is held at level 0.", t.name)}));
+        };
+        // what each item asks of the most demanding motor: base plus its offset, within the toy's own limit
+        let base = t.base.iter().copied().max().unwrap_or(0) as i32;
+        let over: Vec<(usize, u8)> = t.pl.items.iter().enumerate()
+            .map(|(n, it)| (n + 1, (base + it.level).clamp(0, t.max_level as i32) as u8))
+            .filter(|&(_, want)| want > limit)
+            .collect();
+        let most = over.iter().map(|&(_, want)| want).max()?;
+        let numbers = over.iter().map(|(n, _)| n.to_string()).collect::<Vec<_>>().join(", ");
+        let (which, asks) = if over.len() == 1 { ("item", "asks for") } else { ("items", "ask for up to") };
+        Some(json!({"toy": t.id, "code": "over_placement_limit", "items": over.iter().map(|o| o.0).collect::<Vec<_>>(),
+            "message": format!("{}: {which} {numbers} {asks} level {most}; the placement '{p}' caps it at {limit}.", t.name)}))
     }
 
     /// How long the step a hold is in has left, and what follows it: "base", "climb", "level" (the climb is over), or, when
@@ -1116,13 +1331,16 @@ impl Core {
         json!({
             "id": t.id, "name": t.name, "model": t.model, "modelLabel": t.model.label(),
             "motors": t.model.motor_names(), "address": t.address,
-            "link": t.link, "battery": t.battery, "rssi": t.rssi, "maxLevel": t.max_level, "autoConnect": t.auto_connect, "searching": t.searching && t.link != LinkState::Connected,
+            "link": t.link, "battery": t.battery, "rssi": t.rssi, "maxLevel": t.max_level, "placement": t.placement, "placementLimit": t.limit, "cap": t.cap(), "autoConnect": t.auto_connect, "searching": t.searching && t.link != LinkState::Connected,
             "base": t.base,
             "hold": self.hold_json(t), "atBase": t.at_base, "deferTo": self.defer_to(t),
             // what the toy is being sent; unknown while the link is down
             "output": if t.link == LinkState::Connected { json!(t.sent) } else { Value::Null },
             "activity": activity,
             "mayBeRunning": t.may_be_running,
+            "offlineSecs": if t.link == LinkState::Connected { Value::Null } else { json!(t.offline as u64) },
+            "folded": self.folded(t),
+            "watchdog": watchdog_json(t),
             "lastReply": t.last_reply,
             "playlist": {
                 "status": t.pl.status, "mode": t.pl.mode, "index": t.pl.index, "pos": round1(t.pl.pos),
@@ -1137,6 +1355,7 @@ impl Core {
             "session": self.session_json(),
             "warnings": self.warnings(),
             "holdSettings": self.holds,
+            "placements": self.placements,
         })
     }
 
@@ -1162,7 +1381,7 @@ impl Core {
         crate::store::Workspace {
             version: 1,
             length: self.session.length,
-            toys: self.toys.iter().map(|t| SessionToy { toy: t.id.clone(), base: vec![0; t.model.motors()], mode: t.pl.mode, items: t.pl.items.clone() }).collect(),
+            toys: self.toys.iter().map(|t| SessionToy { toy: t.id.clone(), base: vec![0; t.model.motors()], placement: None, mode: t.pl.mode, items: t.pl.items.clone() }).collect(),
         }
     }
 
@@ -1197,6 +1416,9 @@ impl Core {
             if st.items.len() <= MAX_ITEMS {
                 let _ = self.set_playlist(&st.toy, st.mode, st.items.clone());
             }
+            if st.placement.is_some() {
+                let _ = self.set_placement(&st.toy, st.placement.clone());
+            }
             let base: Vec<u8> = if st.base.is_empty() { vec![0] } else { st.base.clone() };
             let _ = self.set_base(&st.toy, &base[..base.len().min(model.motors())]);
         }
@@ -1210,7 +1432,7 @@ impl Core {
             name: name.to_string(),
             length: self.session.length,
             holds: Some(self.holds),
-            toys: self.toys.iter().map(|t| SessionToy { toy: t.id.clone(), base: t.base.clone(), mode: t.pl.mode, items: t.pl.items.clone() }).collect(),
+            toys: self.toys.iter().map(|t| SessionToy { toy: t.id.clone(), base: t.base.clone(), placement: t.placement.clone(), mode: t.pl.mode, items: t.pl.items.clone() }).collect(),
         }
     }
 
@@ -1255,7 +1477,7 @@ mod tests {
     use crate::defaults;
 
     fn conf(id: &str, model: Model) -> ToyConf {
-        ToyConf { id: id.into(), name: id.to_uppercase(), model, max_level: model.default_max(), link: "local".into(), address: format!("addr-{id}"), auto_connect: true }
+        ToyConf { id: id.into(), name: id.to_uppercase(), model, max_level: model.default_max(), link: "local".into(), address: format!("addr-{id}"), auto_connect: true, placement: None }
     }
 
     fn core(toys: &[(&str, Model)]) -> Core {
@@ -1515,7 +1737,7 @@ mod tests {
         assert!(matches!(c.play("h"), Err(EngineError::LinkLost(_))));
         // loading a session starts nothing, only sets base levels
         c.set_link("h", LinkState::Connected);
-        let s = SessionFile { version: 1, name: "S".into(), length: 600, holds: None, toys: vec![SessionToy { toy: "h".into(), base: vec![9], mode: Mode::Loop, items: vec![item("steady", 5, 0)] }, SessionToy { toy: "gone".into(), base: vec![1], mode: Mode::Loop, items: vec![] }] };
+        let s = SessionFile { version: 1, name: "S".into(), length: 600, holds: None, toys: vec![SessionToy { toy: "h".into(), base: vec![9], placement: None, mode: Mode::Loop, items: vec![item("steady", 5, 0)] }, SessionToy { toy: "gone".into(), base: vec![1], placement: None, mode: Mode::Loop, items: vec![] }] };
         let skipped = c.load_session(&s);
         assert_eq!(skipped, vec!["gone".to_string()]);
         let t = c.toy("h").unwrap();
@@ -1595,3 +1817,15 @@ mod tests {
 #[cfg(test)]
 #[path = "engine_hold_tests.rs"]
 mod hold_tests;
+
+#[cfg(test)]
+#[path = "engine_placement_tests.rs"]
+mod placement_tests;
+
+#[cfg(test)]
+#[path = "engine_offline_tests.rs"]
+mod offline_tests;
+
+#[cfg(test)]
+#[path = "engine_watchdog_tests.rs"]
+mod watchdog_tests;
