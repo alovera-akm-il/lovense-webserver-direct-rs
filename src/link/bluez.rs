@@ -15,13 +15,42 @@ use tokio::{
 };
 use tracing::{debug, info};
 
-use super::{Conn, Connected, Found, LinkEvent, ToyLink};
+use super::{
+    Conn, Connected, Found, LinkEvent, ToyLink,
+    scan_gate::{Radio, ScanGate},
+};
 use crate::{model::Model, protocol};
+
+/// The adapter's scan, as the gate turns it on and off.
+struct Scanner(Adapter);
+
+impl Radio for Scanner {
+    fn start(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            match self.0.start_scan(ScanFilter::default()).await {
+                Ok(()) => Ok(()),
+                // BlueZ says so when a scan is on already, which is all that was wanted
+                Err(e) if e.to_string().to_lowercase().contains("already in progress") => {
+                    debug!("a scan was already running; sharing it");
+                    Ok(())
+                }
+                Err(e) => Err(format!("cannot start looking: {e}")),
+            }
+        })
+    }
+    fn stop(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let _ = self.0.stop_scan().await;
+        })
+    }
+}
+
+type Gate = Arc<ScanGate<Scanner>>;
 
 pub struct BluezLink {
     /// An adapter's address (`AA:BB:..`) or name (`hci0`); empty means the first one.
     want: String,
-    adapter: OnceCell<(Adapter, Option<u16>)>,
+    adapter: OnceCell<(Adapter, Option<u16>, Gate)>,
 }
 
 impl BluezLink {
@@ -29,7 +58,7 @@ impl BluezLink {
         BluezLink { want: want.into(), adapter: OnceCell::new() }
     }
 
-    async fn adapter(&self) -> Result<&(Adapter, Option<u16>), String> {
+    async fn adapter(&self) -> Result<&(Adapter, Option<u16>, Gate), String> {
         self.adapter
             .get_or_try_init(|| async {
                 let m = Manager::new().await.map_err(|e| format!("Bluetooth is not available: {e}"))?;
@@ -51,7 +80,8 @@ impl BluezLink {
                 let (a, hci, addr) = pick.ok_or_else(|| format!("no Bluetooth adapter '{w}' (use its address, or a name like hci0)"))?;
                 info!("using Bluetooth adapter {hci} {addr}");
                 let idx = hci.strip_prefix("hci").and_then(|n| n.parse::<u16>().ok());
-                Ok((a, idx))
+                let gate = ScanGate::new(Scanner(a.clone()));
+                Ok((a, idx, gate))
             })
             .await
     }
@@ -92,11 +122,11 @@ impl ToyLink for BluezLink {
 
     fn scan(&self, secs: f32) -> BoxFuture<'_, Result<Vec<Found>, String>> {
         Box::pin(async move {
-            let (adapter, _) = self.adapter().await?;
+            let (adapter, _, gate) = self.adapter().await?;
             // BlueZ remembers every device it has ever heard, so the list says nothing about what is on now. A device is on if
             // it sends a signal-strength update while this scan runs.
             let mut events = adapter.events().await.map_err(|e| format!("cannot listen for devices: {e}"))?;
-            adapter.start_scan(ScanFilter::default()).await.map_err(|e| format!("cannot start looking: {e}"))?;
+            let hold = gate.hold().await?;
             let mut heard: HashMap<_, i16> = HashMap::new();
             let end = tokio::time::Instant::now() + Duration::from_secs_f32(secs);
             while let Ok(Some(ev)) = timeout_at(end, events.next()).await {
@@ -105,7 +135,7 @@ impl ToyLink for BluezLink {
                 }
             }
             let peripherals = adapter.peripherals().await.map_err(|e| format!("cannot list what was heard: {e}"))?;
-            let _ = adapter.stop_scan().await;
+            drop(hold);
             let mut out = vec![];
             for p in peripherals {
                 let Ok(Some(props)) = p.properties().await else { continue };
@@ -120,11 +150,11 @@ impl ToyLink for BluezLink {
 
     fn connect<'a>(&'a self, address: &'a str) -> BoxFuture<'a, Result<Connected, String>> {
         Box::pin(async move {
-            let (adapter, hci) = self.adapter().await?;
+            let (adapter, hci, gate) = self.adapter().await?;
             let mut p = find(adapter, address).await;
             if p.is_none() {
-                // not heard since this run started: look for it for a few seconds
-                adapter.start_scan(ScanFilter::default()).await.map_err(|e| format!("cannot start looking: {e}"))?;
+                // not heard since this run started: look for it for a few seconds, sharing the scan with any other toy that is
+                let _hold = gate.hold().await?;
                 for _ in 0..16 {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     p = find(adapter, address).await;
@@ -132,7 +162,6 @@ impl ToyLink for BluezLink {
                         break;
                     }
                 }
-                let _ = adapter.stop_scan().await;
             }
             let p = p.ok_or_else(|| "it has not been heard (is it on, and in range?)".to_string())?;
             if let Ok(Some(props)) = p.properties().await {

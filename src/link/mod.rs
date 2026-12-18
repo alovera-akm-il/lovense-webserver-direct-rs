@@ -10,6 +10,8 @@ use crate::model::Model;
 
 #[cfg(feature = "bluetooth")]
 pub mod bluez;
+#[cfg_attr(not(feature = "bluetooth"), allow(dead_code))]
+pub mod scan_gate;
 pub mod sim;
 
 /// A toy heard while scanning.
