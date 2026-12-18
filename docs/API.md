@@ -35,7 +35,7 @@ its own WebSocket client. Plain HTTP avoids that.)
 | Content type | A JSON body is read whatever its `Content-Type` is, so `curl -d '{...}'` works without `-H` |
 | Trailing slash | Not accepted: `/api/v1/state`, not `/api/v1/state/` |
 | Version | In the path (`/api/v1`). Within a version, changes only add |
-| Auth | None by default, like the DG-LAB console. If `token` is set in `preferences.json`, send `Authorization: Bearer <token>` |
+| Auth | None by default, like the DG-LAB console. If `token` is set in `preferences.json`, send `Authorization: Bearer <token>`. The page asks for it in a sign-in dialog (it can remember it on that device) and Settings can set, change or remove it; `GET /settings` says only whether one is set, never what it is. `/health` needs none |
 
 **Who can reach it** is set by `bind` in `preferences.json`, as for the page. The
 default is `["0.0.0.0"]`: every network interface, so anyone on the network can

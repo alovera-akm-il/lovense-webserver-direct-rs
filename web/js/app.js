@@ -29,7 +29,15 @@ const S = {
   online: false, theme: 'system', busy: new Set()
 };
 const last = {};
-let token = sessionStorage.getItem('lovense-token') || '';
+const TOKEN_KEY = 'lovense-token';
+let token = sessionStorage.getItem(TOKEN_KEY) || localStorage.getItem(TOKEN_KEY) || '';
+/** Keeps the access token for this tab, or (when asked to remember) for this browser; '' forgets it. */
+function keepToken(t, remember) {
+  token = t;
+  sessionStorage.removeItem(TOKEN_KEY); localStorage.removeItem(TOKEN_KEY);
+  if (t) (remember ? localStorage : sessionStorage).setItem(TOKEN_KEY, t);
+}
+const tokenRemembered = () => !!localStorage.getItem(TOKEN_KEY);
 
 /* ---------- talking to the server ---------- */
 class ApiErr extends Error { constructor(code, msg, info) { super(msg); this.code = code; this.info = info || {}; } }
@@ -41,16 +49,55 @@ async function api(method, path, body, opts = {}) {
   if (body !== undefined) {
     if (opts.raw) payload = body; else { headers['Content-Type'] = 'application/json'; payload = JSON.stringify(body); }
   }
+  const sent = token;
   let r;
   try { r = await fetch(API + path, { method, headers, body: payload }); }
   catch { throw new ApiErr('unreachable', 'The server cannot be reached.'); }
   if (r.status === 401 && !opts.retried) {
-    const t = window.prompt('This server needs its access token:');
-    if (t) { token = t; sessionStorage.setItem('lovense-token', t); return api(method, path, body, { ...opts, retried: true }); }
+    await reauth(sent);
+    return api(method, path, body, { ...opts, retried: true });
   }
   const j = await r.json().catch(() => null);
   if (!r.ok) throw new ApiErr(j?.error?.code || 'error', j?.error?.message || r.statusText, j?.error);
   return j;
+}
+
+/** The server refused the token `sent`: drop it if it is still the one held, and ask for the right one. */
+async function reauth(sent) {
+  if (token !== sent) return;           // someone already signed in again while this request was in flight
+  keepToken('', false);
+  await signIn(sent ? 'The token this page had was refused, so it was forgotten.' : '');
+}
+let signing = null;
+/** Asks for the access token in a dialog that stays until the server accepts one. Many callers share one dialog. */
+function signIn(why) {
+  if (signing) return signing;
+  signing = new Promise(res => {
+    const d = $('#signin');
+    d.innerHTML = `<form method="dialog"><div class="dlg-head"><h3>Sign in</h3></div><div class="dlg-body">
+      <p>This server needs its access token before it will show or drive the toys.${why ? ' ' + esc(why) : ''}</p>
+      <label class="field"><span class="label">Access token</span><input type="password" id="siTok" autocomplete="current-password" spellcheck="false"></label>
+      <label class="row"><input type="checkbox" id="siRem"> <span>Remember it on this device</span></label>
+      <p class="fine err" id="siErr" role="alert" hidden></p></div>
+      <div class="dlg-foot"><button class="btn btn-ink" id="siGo" value="ok">Sign in</button></div></form>`;
+    const input = $('#siTok', d), err = $('#siErr', d), go = $('#siGo', d);
+    const fail = m => { err.textContent = m; err.hidden = false; go.disabled = false; input.select(); };
+    d.oncancel = e => e.preventDefault();
+    d.querySelector('form').onsubmit = async ev => {
+      ev.preventDefault();
+      const t = input.value.trim();
+      if (!t) return;
+      go.disabled = true; err.hidden = true;
+      let r;
+      try { r = await fetch(API + '/state', { headers: { Authorization: 'Bearer ' + t } }); }
+      catch { return fail('The server cannot be reached.'); }
+      if (r.status === 401) return fail('That is not the token.');
+      keepToken(t, $('#siRem', d).checked);
+      d.oncancel = null; d.close(); res(true);
+    };
+    d.showModal(); input.focus();
+  }).finally(() => { signing = null; });
+  return signing;
 }
 
 let toastTimer;
@@ -70,7 +117,7 @@ async function run(fn, ok) {
 function dialog(html, sheet) {
   const d = $(sheet ? '#sheet' : '#dlg');
   d.innerHTML = html;
-  d.onclick = null; d.oncancel = null; d.onclose = null;
+  d.onclick = null; d.oncancel = null; d.onclose = null; d.onchange = null;
   if (!d.open) d.showModal();
   return d;
 }
@@ -105,8 +152,9 @@ function applyTheme() {
 async function events() {
   for (;;) {
     try {
-      const r = await fetch(API + '/events', { headers: token ? { Authorization: 'Bearer ' + token } : {} });
-      if (r.status === 401) { const t = window.prompt('This server needs its access token:'); if (t) { token = t; sessionStorage.setItem('lovense-token', t); } await sleep(500); continue; }
+      const sent = token;
+      const r = await fetch(API + '/events', { headers: sent ? { Authorization: 'Bearer ' + sent } : {} });
+      if (r.status === 401) { await reauth(sent); await sleep(500); continue; }
       if (!r.ok || !r.body) throw new Error('no stream');
       setOnline(true);
       const reader = r.body.getReader(), dec = new TextDecoder();
@@ -860,6 +908,43 @@ async function upload(files) {
   await loadLib();
 }
 
+/* ---------- the access token ---------- */
+const randomToken = () => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(24)))).replace(/\+/g, '-').replace(/\//g, '_');
+const goodToken = t => /^[\x21-\x7e]{8,}$/.test(t);
+function changeToken(had) {
+  const d = dialog(`<form method="dialog"><div class="dlg-head"><h3>${had ? 'Change' : 'Set'} the access token</h3><button type="button" class="x" data-r="0" aria-label="Close">✕</button></div><div class="dlg-body">
+    <p class="fine">Every page and script that drives the toys must send this token. Copy it somewhere safe: it is not shown again.${had ? ' Anyone signed in with the old one will be asked again.' : ''}</p>
+    <label class="field"><span class="label">Token (at least 8 characters, no spaces)</span><input type="text" id="tkNew" autocomplete="off" spellcheck="false"></label>
+    <div class="row"><button type="button" class="btn" data-a="gen">Make a random one</button></div>
+    <p class="fine err" id="tkErr" role="alert" hidden></p></div>
+    <div class="dlg-foot"><button type="button" class="btn" data-r="0">Cancel</button><button class="btn btn-ink" value="ok">Save</button></div></form>`);
+  const input = $('#tkNew', d), err = $('#tkErr', d);
+  input.focus();
+  const back = () => $('#btnSettings').click();
+  d.onclick = e => {
+    if (e.target.closest('[data-r]')) { d.close(); back(); }
+    else if (e.target.closest('[data-a="gen"]')) { input.value = randomToken(); err.hidden = true; input.select(); }
+  };
+  d.querySelector('form').onsubmit = async ev => {
+    ev.preventDefault();
+    const t = input.value.trim();
+    if (!goodToken(t)) { err.textContent = 'Use at least 8 letters, digits or symbols, and no spaces.'; err.hidden = false; return; }
+    const keep = tokenRemembered();
+    if (await run(() => api('PATCH', '/settings', { token: t }))) {
+      keepToken(t, keep);
+      toast('The access token is changed. Other pages and scripts need the new one.');
+      d.close(); back();
+    }
+  };
+}
+async function removeToken(bind) {
+  const open = bind.some(a => !/^(127\.|::1$|localhost$)/.test(a));
+  const msg = 'Remove the access token? Anyone who can reach this address will be able to drive the toys.' + (open ? ' The program listens beyond this computer, so a session will not start until you set a token again, listen only on this computer, or allow it in Settings.' : '');
+  const yes = await ask(msg, 'Remove it');
+  if (yes && await run(() => api('PATCH', '/settings', { token: '' }), 'The access token is removed.')) keepToken('', false);
+  $('#btnSettings').click();
+}
+
 /* ---------- settings, theme, keys ---------- */
 $('#btnTheme').onclick = async () => { S.theme = effectiveTheme() === 'dark' ? 'light' : 'dark'; applyTheme(); await run(() => api('PATCH', '/settings', { ui: { theme: S.theme } })); };
 $('#btnSettings').onclick = async () => {
@@ -872,9 +957,18 @@ $('#btnSettings').onclick = async () => {
     <label class="row"><input type="checkbox" id="sOpen"${set.safety.allowOpenAccess ? ' checked' : ''}> <span>Let a session start even though the program can be reached from the network and has no access token</span></label>
     <label class="row"><input type="checkbox" id="sStop"${set.safety.stopOnStart ? ' checked' : ''}> <span>When the program starts, connect the saved toys that are set to connect by themselves, and stop them</span></label>
     <label class="row"><input type="checkbox" id="sAwake"${set.safety.keepAwake ? ' checked' : ''}> <span>Keep the computer awake while a toy is playing</span></label>
-    <p class="fine">Listening on port ${set.port} (${set.bind.map(esc).join(', ')}). ${set.token ? 'An access token is set.' : 'There is no password: anyone who can reach this address can drive the toys.'} Port and addresses change in preferences.json and apply at the next start.</p>
+    <div class="field"><span class="label">Access token</span>
+      <p class="fine">${set.token ? 'A token is set: every page and script must send it.' : 'There is no token: anyone who can reach this address can drive the toys.'}</p>
+      <div class="row"><button type="button" class="btn" data-a="tok">${set.token ? 'Change the token…' : 'Set a token…'}</button>${set.token ? '<button type="button" class="btn" data-a="rm">Remove the token…</button>' : ''}${token ? '<button type="button" class="btn" data-a="out">Sign out of this browser</button>' : ''}</div></div>
+    <p class="fine">Listening on port ${set.port} (${set.bind.map(esc).join(', ')}). Port and addresses change in preferences.json and apply at the next start.</p>
     <p class="fine">Saved in ${esc(paths?.config || '')}</p></div>`);
-  d.onclick = e => { if (e.target.closest('[data-r]')) d.close(); };
+  d.onclick = e => {
+    if (e.target.closest('[data-r]')) { d.close(); return; }
+    const a = e.target.closest('[data-a]')?.dataset.a;
+    if (a === 'tok') changeToken(!!set.token);
+    else if (a === 'rm') removeToken(set.bind);
+    else if (a === 'out') { keepToken('', false); location.reload(); }
+  };
   d.onchange = async () => { await run(() => api('PATCH', '/settings', { ui: { theme: $('#sTheme').value, foldOfflineMins: Math.max(0, Math.round(+$('#sFold').value || 0)) }, safety: { stopOnStart: $('#sStop').checked, keepAwake: $('#sAwake').checked, silentSecs: Math.max(0, Math.round(+$('#sSilent').value || 0)), escalateSecs: Math.max(0, Math.round(+$('#sEsc').value || 0)), allowOpenAccess: $('#sOpen').checked } })); };
 };
 document.addEventListener('keydown', e => {

@@ -28,7 +28,9 @@ toy's edit dialog). Everything is saved in
 It listens on **every network interface** (`0.0.0.0`, port 4100), so the page is
 also at `http://<this computer's address>:4100/` from other devices; the address is
 printed when it starts. **There is no password**: anyone on the network can drive
-the toys. Set a `token` (`lovensectl.py settings set token SECRET`), or listen only
+the toys. Set a `token` (in the page's Settings under Access token, or
+`lovensectl.py settings set token SECRET`); the page then asks for it in a sign-in
+dialog, and can remember it on that device. Or listen only
 on this computer with `--bind loopback` (or `"bind": ["127.0.0.1"]` in
 `preferences.json`), if that is not what you want.
 

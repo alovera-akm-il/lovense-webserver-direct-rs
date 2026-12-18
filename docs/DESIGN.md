@@ -267,7 +267,10 @@ warn when a toy's charge looks too low for the time left.
 - A command counts as delivered only when the toy replies (`OK;` or an echo).
 - There is no password, as in the DG-LAB console: the default `bind` is `0.0.0.0`
   (every network interface), so anyone on the network can drive the toys unless a
-  `token` is set or `bind` is `["127.0.0.1"]`.
+  `token` is set or `bind` is `["127.0.0.1"]`. The page signs in with a dialog that
+  checks the token against the server before keeping it (for the tab, or for the
+  browser if asked), forgets one the server refuses, and Settings can make, change
+  or remove the token; the server only ever says whether one is set.
 - **Nothing starts while it is open and unprotected.** A session, a playlist or a
   `run` is refused (`open_network`) when the program listens on any address beyond
   this computer and there is no `token`, unless `safety.allowOpenAccess` is on.
