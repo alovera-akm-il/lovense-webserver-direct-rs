@@ -124,6 +124,15 @@ blocked in BlueZ) it was out of reach for about six minutes. That is probably
 BlueZ forgetting the device after the block, not the machine, but it was not
 proven.
 
+With the machine set to carry on by itself after a dropped link (see
+[Carrying on after a dropped link](API.md#carrying-on-after-a-dropped-link)), the
+same radio drop was run twice with a steady wave at base level 3: the radio was
+off for 8 s, the machine reconnected about 4.5 s after it came back, and its
+playlist played again by itself, climbing from nothing to level 3 over about 4 s.
+The owner saw it stop when the radio went off and start again afterwards (the
+second run; the first was not watched). The server sent the stop first and the
+first level followed it by about 0.2 s. It was away for 13 s of the 60 s allowed.
+
 How long it took to stop was bounded by comparing the time the server logged
 the link lost with the time the owner's "it stopped" message was sent: 4.6 s in
 one run and 1.6 s in the other. So it stops within about 1.6 s of the link
