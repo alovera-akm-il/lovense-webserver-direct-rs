@@ -105,7 +105,7 @@ Anyone who can reach the server's port can drive the toys unless a token is set
 | Time | seconds, `90s`, `5m`, `1h30m`, `1.5h`, `1:30`, `1:30:00` | `30`, `90s`, `2m`, `1h30m` |
 | Session length | a time, or `0` for until stopped (up to 8 hours) | `session length 2h`, `session length 0` |
 | Level | a whole number 0 to 20; **one number applies to every motor**, or one for each motor | `5`, `5,3`, `5 3` |
-| Item offset | added to the base level; sign optional | `+3`, `-2`, `0` |
+| Item offset | added to the base level; sign optional (the API calls it `level`, and `--level` and `PATTERN:TIME:LEVEL` in `--help` mean the same) | `+3`, `-2`, `0` |
 | Playlist item | `PATTERN:TIME` or `PATTERN:TIME:OFFSET` | `alternate:30`, `chase:2m:+2` |
 | Pattern | its slug or its name, or the start of either | `slow-build`, `"Slow build"`, `slow` |
 | Item number | from 1 (the API itself counts from 0) | `playlist remove edger 1` |
@@ -341,8 +341,8 @@ Each method returns the server's reply as parsed JSON. `toy_id` is the id
 | Group | Methods |
 |---|---|
 | Reading | `info()`, `health()`, `state()`, `toys()`, `toy(id)`, `find_toy(ref)` |
-| Finding toys | `scan(secs)`, `scan_results()`, `add_toy(address, name, model=None)`, `connect(id)`, `disconnect(id)`, `switched_off(id)`, `forget(id)`, `patch_toy(id, name=, max_level=, auto_connect=)` |
-| Placements | `placements()`, `set_placements({name: limit})`, `patch_toy(id, placement=)` |
+| Finding toys | `scan(secs)`, `scan_results()`, `add_toy(address, name, model=None)`, `connect(id)`, `disconnect(id)`, `switched_off(id)`, `forget(id)`, `patch_toy(id, name=, max_level=, auto_connect=, placement=, resume=)` (`resume` is `{"on": True, "withinSecs": 60, "rampSecs": 5}`, any of the three) |
+| Placements | `placements()`, `set_placements({name: limit})` (`None` removes one), `patch_toy(id, placement=)` (`""` for none) |
 | Levels | `base(id, levels)`, `run(id, levels, secs)`, `stop(id)`, `stop_all()` |
 | Holds | `press_hold(kind, id=None)`, `end_holds(id=None)`, `hold_settings()`, `set_hold_settings(...)` |
 | Playlists | `playlist(id)`, `set_playlist(id, items, mode)`, `set_mode(id, mode)`, `add_item(id, pat, dur, level)`, `patch_item(id, index, dur=, level=)`, `delete_item(id, index)`, `move_item(id, from, to)`, `play(id)`, `pause(id)`, `next(id)`, `prev(id)`, `jump(id, index)`, `save_playlist(id, name, replace)` |
@@ -489,7 +489,7 @@ Error messages go to standard error; results go to standard output.
 python3 scripts/test_lovensectl.py
 ```
 
-75 tests: parsing, errors and exit codes, address and token rules, and the whole
+94 tests: parsing, errors and exit codes, address and token rules, and the whole
 client and command line against the real server with **simulated toys**
 (`--sim`), on a free port and in a temporary settings folder. The server tests
 use `target/release/lovense-webserver-direct`, else `target/debug/...`, else
